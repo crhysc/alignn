@@ -252,11 +252,14 @@ def structures_from_benchmark_csv(path, column: str = "prediction") -> List:
     """
     import csv
 
-    from jarvis.core.atoms import Atoms
+    # Poscar.from_string, not Atoms.from_poscar: the latter takes a *path*
+    # and calls open() on it, so handing it POSCAR text raises
+    # "OSError: File name too long" once the cell is bigger than a filename.
+    from jarvis.io.vasp.inputs import Poscar
 
     out = []
     with open(path, newline="") as fh:
         for row in csv.DictReader(fh):
             text = row[column].replace("\\n", "\n")
-            out.append(Atoms.from_poscar(text))
+            out.append(Poscar.from_string(text).atoms)
     return out

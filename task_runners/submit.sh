@@ -39,7 +39,14 @@ export ALIGNN_RUNS="${CSP_RUNS:-$REPO/runs}"
 
 # Size the array from the same arguments the elements will run with, so a
 # non-default --seeds cannot silently under- or over-submit.
-N_UNITS="$(python "$HERE/run_task.py" "$TASK" --count "${ARGS[@]+"${ARGS[@]}"}")"
+# Sizing the array only needs to import tasks.py, which is stdlib plus
+# alignn.inverse.ablations (a pure typing/dict module).  It deliberately does
+# NOT need the training environment: on a heterogeneous cluster the submit host
+# and the compute nodes can differ in architecture, and the conda envs built
+# for the compute nodes will not execute here.  CSP_SUBMIT_PYTHON names an
+# interpreter that runs on the *submit* host.
+SUBMIT_PY="${CSP_SUBMIT_PYTHON:-python}"
+N_UNITS="$("$SUBMIT_PY" "$HERE/run_task.py" "$TASK" --count "${ARGS[@]+"${ARGS[@]}"}")"
 if [ "$N_UNITS" -lt 1 ]; then
     echo "task '$TASK' has no units" >&2
     exit 1

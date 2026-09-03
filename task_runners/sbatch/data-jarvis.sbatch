@@ -28,6 +28,9 @@
 #
 
 cd "${SLURM_SUBMIT_DIR:-$PWD}"
+# Pure crystallography: needs pymatgen, which lives in the scoring
+# environment, not the training one.  See task_runners/common.sh.
+export CSP_WANT_SCORE_ENV=1
 source task_runners/common.sh
 
 # shellcheck disable=SC2086  # CSP_RUN_ARGS is a deliberate word-split

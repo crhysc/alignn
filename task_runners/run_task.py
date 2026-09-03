@@ -205,6 +205,13 @@ def build_ctx(args, task: T.Task) -> T.Ctx:
         smoke=args.smoke,
         quick=args.quick,
         from_scratch=args.from_scratch,
+        # The task declares what its comparison needs; the flag overrides.
+        select_on=args.select_on or task.select_on,
+        early_stop_patience=(
+            args.early_stop_patience
+            if args.early_stop_patience is not None
+            else task.early_stop_patience
+        ),
     )
 
 
@@ -529,6 +536,21 @@ def main() -> int:
         "--from-scratch",
         action="store_true",
         help="bench-alex: train on Alexandria alone, no pretrained init",
+    )
+    ap.add_argument(
+        "--select-on",
+        default=None,
+        choices=["total", "structural"],
+        help="which validation loss picks best_model.pt (default: whatever "
+        "the task declares).  'structural' is lattice+coordinate only, the "
+        "part every arm shares whether or not it also has an angular term",
+    )
+    ap.add_argument(
+        "--early-stop-patience",
+        type=int,
+        default=None,
+        help="stop a training after this many epochs with no improvement "
+        "(default: the task's; 0 = never)",
     )
     args = ap.parse_args()
 

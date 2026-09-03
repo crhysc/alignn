@@ -50,6 +50,19 @@ def hash10(values):
     return h.hexdigest()[:10]
 
 
+def canonical_cell(pmg):
+    """Primitive + Niggli-reduced cell: the basis AtomBench actually scores in.
+
+    Identical to the helper in ``prepare_alex_data.py``; see there for the full
+    rationale.  In short, ``compute_metrics.py`` reduces *both* target and
+    prediction this way before every lattice metric, so the shipped database
+    cell is never the cell the numbers are computed in.
+    """
+    return pmg.get_primitive_structure().get_reduced_structure(
+        reduction_algo="niggli"
+    )
+
+
 def canonicalise(pmg_struct, symprec: float = 0.1):
     """Return (cif_raw, cif_conv, spg_num, spg_conv); never raises."""
     try:
@@ -70,8 +83,11 @@ def cif_to_poscar_string(cif_str: str) -> str:
     return Poscar(pmg_to_atoms(pmg)).to_string()
 
 
-def collect_records(dataset: str, target_key: str, id_key: str, max_size):
+def collect_records(
+    dataset: str, target_key: str, id_key: str, max_size, canonicalize=True
+):
     records = []
+    n_canon_failed = 0
     for item in tqdm(jarvis_data(dataset), desc=f"scan {dataset}"):
         tgt = item.get(target_key, "na")
         if tgt in ("na", None):
@@ -84,10 +100,19 @@ def collect_records(dataset: str, target_key: str, id_key: str, max_size):
                 continue
         except Exception:
             continue
+        # Selection and the deterministic split are driven by the *shipped*
+        # cell above, so the test set stays the same 103 targets as the raw
+        # pipeline; only the stored geometry moves to the scoring basis.
+        if canonicalize:
+            try:
+                atoms_j = pmg_to_atoms(canonical_cell(pmg))
+            except Exception:
+                n_canon_failed += 1
         records.append(
             {
                 "material_id": item[id_key],
                 "atoms_j": atoms_j,
+                "canonical": bool(canonicalize),
                 "cif_raw": cif_raw,
                 "spg_raw": spg_raw,
                 "formula": pmg.composition.reduced_formula,
@@ -96,6 +121,11 @@ def collect_records(dataset: str, target_key: str, id_key: str, max_size):
         )
         if max_size is not None and len(records) == max_size:
             break
+    if canonicalize:
+        print(
+            f"canonicalized to primitive+Niggli; {n_canon_failed} fell back "
+            "to the shipped cell"
+        )
     return records
 
 
@@ -127,7 +157,13 @@ def serialise(rec, target_key):
         "elements": list(a.elements),
         # POSCAR string for the benchmark CSV `target` column, produced by the
         # same cif round-trip the reference pipeline uses.
-        "target_poscar": cif_to_poscar_string(rec["cif_raw"]),
+        # Must describe the same cell as lattice_mat/frac_coords above, or
+        # the CSV's target column and the training target disagree.
+        "target_poscar": (
+            Poscar(a).to_string()
+            if rec.get("canonical")
+            else cif_to_poscar_string(rec["cif_raw"])
+        ),
     }
 
 
@@ -141,13 +177,24 @@ def main():
     ap.add_argument("--val-ratio", type=float, default=0.1)
     ap.add_argument("--test-ratio", type=float, default=0.1)
     ap.add_argument("--output", required=True)
+    ap.add_argument(
+        "--canonicalize",
+        type=int,
+        default=1,
+        help="store targets in AtomBench's primitive+Niggli scoring basis "
+        "(default on; --canonicalize 0 reproduces the raw database cell)",
+    )
     args = ap.parse_args()
 
     out_dir = Path(args.output)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     records = collect_records(
-        args.dataset, args.target_key, args.id_key, args.max_size
+        args.dataset,
+        args.target_key,
+        args.id_key,
+        args.max_size,
+        canonicalize=bool(args.canonicalize),
     )
     print(f"collected {len(records)} usable entries")
 

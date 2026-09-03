@@ -32,6 +32,21 @@ recovered exactly by the default configuration.
     channel is coupled rather than merely supervised.  ``angle_feedback=False``
     cuts that coupling for the control ablation.
 
+    With ``alignn_layers=0`` there is no line graph and therefore no triplet
+    representation to read, so the head is given the closest thing the pair
+    trunk can offer: the triplet feature is assembled additively from its two
+    constituent bonds and the angle itself,
+
+        z_ijk = angle_embedding(cos theta_ijk) + y_ij + y_jk ,
+
+    taken *after* the pair convolutions so the angular gradient reaches the
+    whole trunk.  The sum is the same combination rule the ALIGNN convolution
+    already uses for its own messages, it is symmetric under swapping the two
+    bonds (as a bond angle is), and it introduces no parameters -- so this arm
+    has exactly the same parameter count as the line-graph one.  The angular
+    channel is then coupled to coordinates only through the shared trunk's
+    gradient, never through a forward path; that absence *is* the ablation.
+
 ``topology="radius"``
     Replaces the hard k-nearest-neighbour rule that decides which bonds may
     form triplets with a radius candidate set plus a DimeNet cutoff envelope
@@ -244,12 +259,6 @@ class ALIGNNCSPDenoiser(nn.Module):
                 f"angle_basis must be one of {ANGLE_BASES}, "
                 f"got {angle_basis!r}"
             )
-        if angle_diffusion and alignn_layers <= 0:
-            raise ValueError(
-                "angle_diffusion needs alignn_layers > 0: the angular "
-                "channel lives on the line graph, which is not built when "
-                "there are no ALIGNN layers"
-            )
         if gate_pair_messages and topology != "radius":
             raise ValueError(
                 "gate_pair_messages requires topology='radius'; the gate is "
@@ -288,12 +297,22 @@ class ALIGNNCSPDenoiser(nn.Module):
             MLPLayer(edge_in, embedding_features),
             MLPLayer(embedding_features, hidden_features),
         )
-        # With no ALIGNN layers there is nothing to consume bond angles, so
-        # the angle encoder is not built and the line graph is never
-        # constructed. That keeps a no-line-graph ablation honest on
-        # parameter count and free of the cost of building triplets it
-        # would then discard.
+        # Two separate questions, because the ablation matrix crosses them.
+        #
+        # use_line_graph -- are there ALIGNN layers, i.e. does angular
+        #   information propagate triplet -> bond -> atom?  This is the
+        #   architectural factor.
+        # use_triplets -- does the triplet set get built at all?  Needed by
+        #   the line graph, and *also* by the angular objective on its own,
+        #   which has to evaluate theta_ijk somewhere even when no message
+        #   ever travels along a triplet.
+        #
+        # With neither, the angle encoder is not built and no triplet is
+        # constructed, which keeps a plain no-line-graph arm honest on
+        # parameter count and free of the cost of building triplets it would
+        # then discard.
         self.use_line_graph = alignn_layers > 0
+        self.use_triplets = self.use_line_graph or angle_diffusion
         self.angle_embedding = (
             nn.Sequential(
                 *_angle_basis_layers(
@@ -303,7 +322,7 @@ class ALIGNNCSPDenoiser(nn.Module):
                     hidden_features,
                 )
             )
-            if self.use_line_graph
+            if self.use_triplets
             else None
         )
         # DimeNet's polynomial cutoff envelope, already implemented in this
@@ -438,6 +457,37 @@ class ALIGNNCSPDenoiser(nn.Module):
             df.shape[0], -1
         )
 
+    def _angle_output(
+        self,
+        z: torch.Tensor,
+        r: torch.Tensor,
+        tri: Tuple,
+        src: torch.Tensor,
+        dst: torch.Tensor,
+        image: torch.Tensor,
+        edge_graph_id: torch.Tensor,
+    ) -> Dict[str, torch.Tensor]:
+        """Per-triplet prediction plus everything the loss needs for a target.
+
+        Identical whichever representation ``z`` came from, so the two arms of
+        the line-graph factor differ only in how ``z`` was built and never in
+        what is predicted, what it is compared against, or how it is weighted.
+        """
+        lg_src, lg_dst, tri_w, cos_theta = tri
+        return {
+            "eps": self.angle_head(z).squeeze(-1),
+            "theta_t": bond_angle(r[lg_src], r[lg_dst]),
+            "weight": (
+                torch.ones_like(cos_theta) if tri_w is None else tri_w
+            ),
+            "lg_src": lg_src,
+            "lg_dst": lg_dst,
+            "src": src,
+            "dst": dst,
+            "image": image,
+            "edge_graph_id": edge_graph_id,
+        }
+
     # ── forward ──────────────────────────────────────────────────────────
     def forward(
         self,
@@ -501,7 +551,9 @@ class ALIGNNCSPDenoiser(nn.Module):
             torch.cat([self.rbf(dist), self._fourier(df)], dim=-1)
         )
         angle_out: Optional[Dict[str, torch.Tensor]] = None
-        if self.use_line_graph:
+        z: Optional[torch.Tensor] = None
+        tri: Optional[Tuple] = None
+        if self.use_triplets:
             if s_edge is None:
                 # Original topology: a bond may join a triplet if it is among
                 # the k shortest at its destination atom.
@@ -523,6 +575,10 @@ class ALIGNNCSPDenoiser(nn.Module):
             )
             cos_theta = torch_bond_cosines(r[lg_src], r[lg_dst])
             z = self.angle_embedding(cos_theta)
+            tri = (lg_src, lg_dst, tri_w, cos_theta)
+
+        if self.use_line_graph:
+            lg_src, lg_dst, tri_w, cos_theta = tri
             # A4: keep the angular features evolving and supervised, but stop
             # them from reaching the bond representation.
             conv_tri_w = tri_w
@@ -543,21 +599,25 @@ class ALIGNNCSPDenoiser(nn.Module):
                     conv_tri_w,
                 )
             if self.angle_head is not None:
-                angle_out = {
-                    "eps": self.angle_head(z).squeeze(-1),
-                    "theta_t": bond_angle(r[lg_src], r[lg_dst]),
-                    "weight": (
-                        torch.ones_like(cos_theta) if tri_w is None else tri_w
-                    ),
-                    "lg_src": lg_src,
-                    "lg_dst": lg_dst,
-                    "src": src,
-                    "dst": dst,
-                    "image": image,
-                    "edge_graph_id": edge_graph_id,
-                }
+                angle_out = self._angle_output(
+                    z, r, tri, src, dst, image, edge_graph_id
+                )
         for layer in self.gcn_layers:
             h, y = layer.forward_tensors(src, dst, num_nodes, h, y, edge_w)
+
+        if self.angle_head is not None and not self.use_line_graph:
+            # No line graph, so there is no evolved triplet representation to
+            # read.  Build one additively from the two bonds the angle is
+            # between, plus the angle itself, at the deepest point the pair
+            # trunk reaches -- which is what lets the angular loss shape the
+            # whole trunk rather than only the edge embedding.  No parameters
+            # are introduced, so this arm matches the line-graph arm exactly
+            # on parameter count.
+            lg_src, lg_dst, _tri_w, _cos = tri
+            z = z + y[lg_src] + y[lg_dst]
+            angle_out = self._angle_output(
+                z, r, tri, src, dst, image, edge_graph_id
+            )
 
         # Coordinate score: sum the fractional edge offsets into their
         # destination atom, each weighted by a learned per-edge scalar.

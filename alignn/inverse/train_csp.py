@@ -242,6 +242,25 @@ def main():
         "angular channel is off, and must be held fixed across an "
         "ablation comparison",
     )
+    ap.add_argument(
+        "--select-on",
+        default="total",
+        choices=["total", "structural"],
+        help="which validation loss picks best_model.pt.  'total' is the "
+        "objective actually trained, including the angular term, and is the "
+        "default.  'structural' is lattice+coordinate only -- the part every "
+        "arm shares -- which is what an ablation crossing the angular "
+        "objective must select on, or arms with and without that term are "
+        "selected by different criteria",
+    )
+    ap.add_argument(
+        "--early-stop-patience",
+        type=int,
+        default=0,
+        help="stop after this many epochs with no improvement in the "
+        "selection loss (0 = never).  best_model.pt is already the best-val "
+        "checkpoint, so this changes wall-clock and not the model chosen",
+    )
     ap.add_argument("--ema-decay", type=float, default=0.999)
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument(
@@ -393,6 +412,7 @@ def main():
     )
 
     best_val = float("inf")
+    best_epoch = 0
     history = []
     t_start = time.time()
     for epoch in range(1, args.epochs + 1):
@@ -458,10 +478,25 @@ def main():
         torch.random.set_rng_state(gen_state)
         for k in val_agg:
             val_agg[k] /= max(nv, 1)
+        # The lattice + coordinate objective, which every configuration
+        # optimises whether or not it also has an angular term.  Recorded
+        # unconditionally so a comparison across the angular factor has one
+        # commensurable loss to quote, and so the number is in history.json
+        # rather than being reconstructed downstream from the weights.
+        val_agg["loss_structural"] = (
+            args.lattice_weight * val_agg["loss_lattice"]
+            + args.frac_weight * val_agg["loss_frac"]
+        )
 
         history.append({"epoch": epoch, "train": agg, "val": val_agg})
-        if val_agg["loss"] < best_val:
-            best_val = val_agg["loss"]
+        selection = (
+            val_agg["loss_structural"]
+            if args.select_on == "structural"
+            else val_agg["loss"]
+        )
+        if selection < best_val:
+            best_val = selection
+            best_epoch = epoch
             torch.save(
                 {
                     "model": model.state_dict(),
@@ -471,9 +506,22 @@ def main():
                     "config": cfg,
                     "epoch": epoch,
                     "val_loss": best_val,
+                    "select_on": args.select_on,
                 },
                 out_dir / "best_model.pt",
             )
+        elif (
+            args.early_stop_patience
+            and epoch - best_epoch >= args.early_stop_patience
+        ):
+            print(
+                f"early stop at epoch {epoch}: no improvement in "
+                f"{args.select_on} val loss for "
+                f"{args.early_stop_patience} epochs "
+                f"(best {best_val:.4f} at epoch {best_epoch})",
+                flush=True,
+            )
+            break
         if epoch % args.log_every == 0 or epoch == 1:
             ang = (
                 f" ang {agg['loss_angle']:.4f}/{val_agg['loss_angle']:.4f}"
@@ -511,7 +559,10 @@ def main():
         out_dir / "last_model.pt",
     )
     (out_dir / "history.json").write_text(json.dumps(history))
-    print(f"done in {time.time() - t_start:.0f}s  best val {best_val:.4f}")
+    print(
+        f"done in {time.time() - t_start:.0f}s  "
+        f"best {args.select_on} val {best_val:.4f} at epoch {best_epoch}"
+    )
 
 
 if __name__ == "__main__":

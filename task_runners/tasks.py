@@ -17,8 +17,13 @@ repository.  Nothing here reimplements the science; it pins the arguments.
     pretrain-transfer     Alexandria from scratch vs fine-tuned
     ablation-linegraph    Table 3, line graph vs pair-graph depth
     angle-ablation        the A0-A6 angular-diffusion suite (this branch)
+    ablation-linegraph-alex   as above, on Alexandria DS-A/B
+    angle-ablation-alex   the A0-A6 suite on Alexandria DS-A/B (825 targets)
+    lg-angle-matrix       line graph x bond-angle diffusion, 2x2, JARVIS
+    lg-angle-matrix-alex  the same 2x2 on Alexandria DS-A/B
     pipeline-ablation     "Closing the loop with the force field"
     symprec-sweep         the symmetrisation tolerance, chosen on validation
+    symprec-sweep-alex    the same, on the Alexandria validation split
     leakage               the 18.4% / 15.4% recall-not-generation caveat
 
 Units are keyed by their run directory, so configurations shared between
@@ -34,7 +39,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
-from alignn.inverse.ablations import ABLATIONS, COMPARISONS, DESCRIPTIONS
+from alignn.inverse.ablations import (
+    ABLATIONS,
+    COMPARISONS,
+    DESCRIPTIONS,
+    MATRIX_COMPARISONS,
+    MATRIX_COMPUTE_COMPARISONS,
+    MATRIX_COMPUTE_DESCRIPTIONS,
+    MATRIX_DESCRIPTIONS,
+    all_cells,
+)
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -147,6 +161,17 @@ class Task:
     #: Whether units want a GPU (drives the sbatch header we ship).
     gpu: bool = True
     default_seeds: Sequence[int] = (0, 1, 2)
+    #: Which validation loss selects best_model.pt.  A task that crosses the
+    #: angular objective must say "structural" here: the trained total is
+    #: ``lat + 10*frac + ang``, so arms with and without the angular term do
+    #: not otherwise select their checkpoint by the same criterion.  ``None``
+    #: leaves train_csp.py's own default ("total") alone.
+    select_on: Optional[str] = None
+    #: Epochs without improvement before training stops (0 = never).  Off by
+    #: default and deliberately so: the one-cycle schedule is defined over
+    #: ``--epochs``, so stopping early means the model never sees the anneal.
+    #: Shorten ``--epochs`` instead unless you specifically want a safety net.
+    early_stop_patience: int = 0
 
 
 @dataclass
@@ -168,6 +193,8 @@ class Ctx:
     smoke: bool = False
     quick: bool = False
     from_scratch: bool = False
+    select_on: Optional[str] = None
+    early_stop_patience: int = 0
 
     # -- derived paths ------------------------------------------------------
     @property
@@ -290,6 +317,10 @@ def train_stage(
         "--log-every",
         "25",
     ]
+    if ctx.select_on:
+        argv += ["--select-on", ctx.select_on]
+    if ctx.early_stop_patience:
+        argv += ["--early-stop-patience", str(ctx.early_stop_patience)]
     if init_from is not None:
         argv += ["--init-from", str(init_from)]
     return Stage(
@@ -375,12 +406,23 @@ def generate_stage(
     )
 
 
+def _score_env_py(script: str, *args: str) -> List[str]:
+    """A stage that must run where pymatgen is.
+
+    Stage argv all start with a bare ``python``, which resolves to whichever
+    environment the job activated -- the TRAINING one.  pymatgen deliberately
+    lives in the scoring environment instead, so anything importing it has to
+    be dispatched there, the way ``score.sh`` already does for itself.
+    """
+    return ["bash", str(REPO / "scripts" / "atombench" / script), *args]
+
+
 def symmetrize_stage(csv_in: Path, csv_out: Path, symprec: float) -> Stage:
     """Idealise each predicted cell to its detected space group."""
     return Stage(
         "symmetrize",
-        _py(
-            "symmetrize_predictions.py",
+        _score_env_py(
+            "symmetrize.sh",
             "--csv",
             str(csv_in),
             "--out",
@@ -543,17 +585,34 @@ def _pretrain(ctx: Ctx) -> List[Unit]:
     ]
 
 
-def _jarvis_units(
+def _split_units(
     ctx: Ctx,
+    split: str,
     config: str,
     group: str,
     *,
     alignn_layers: int = 3,
     gcn_layers: int = 3,
     ablation: str = "A0",
+    augment: int = 0,
+    init_from: Optional[Path] = None,
 ) -> List[Unit]:
-    """Train-and-evaluate units on the JARVIS split, one per seed."""
-    data = ctx.data / "jarvis"
+    """Train-and-evaluate units on one prepared split, one per seed.
+
+    ``split`` names a directory under ``ctx.data`` ("jarvis", "alex") and also
+    keys :data:`EPOCHS`.  This function is split-agnostic on purpose: the
+    ablation arms have to be buildable on any prepared benchmark, and the
+    earlier JARVIS-only version was the single thing pinning the whole angular
+    suite to the 103-target split.
+
+    ``augment`` defaults to 0 for every split because the prepared data is now
+    stored in AtomBench's primitive+Niggli scoring basis (see
+    ``canonical_cell`` in the prepare scripts).  Once the cell is canonical
+    there is one correct basis labelling rather than 48 equivalent ones, so
+    signed-permutation augmentation would relabel away from the basis the
+    metrics are computed in.
+    """
+    data = ctx.data / split
     units = []
     for seed in ctx.seeds:
         rundir = ctx.train_dir(config, seed)
@@ -563,14 +622,12 @@ def _jarvis_units(
                 rundir,
                 data,
                 seed=seed,
-                epochs_key="jarvis",
+                epochs_key=split,
                 alignn_layers=alignn_layers,
                 gcn_layers=gcn_layers,
                 ablation=ablation,
-                # 48 basis relabellings of 847 crystals cost accuracy on a
-                # split this small; the README records augmentation off as
-                # the best small-data setting.
-                augment=0,
+                augment=augment,
+                init_from=init_from,
             )
         ]
         ev, metrics = eval_stages(
@@ -588,6 +645,11 @@ def _jarvis_units(
             )
         )
     return units
+
+
+def _jarvis_units(ctx: Ctx, config: str, group: str, **kw) -> List[Unit]:
+    """The JARVIS split, for the tasks that are specifically about it."""
+    return _split_units(ctx, "jarvis", config, group, **kw)
 
 
 def _bench_jarvis(ctx: Ctx) -> List[Unit]:
@@ -598,44 +660,19 @@ def _alex_units(
     ctx: Ctx, config: str, group: str, *, pretrained: bool
 ) -> List[Unit]:
     """Train-and-evaluate units on Alexandria DS-A/B, one per seed."""
-    data = ctx.data / "alex"
     init = (
         ctx.train_dir("pretrain_dft3d", 0) / "best_model.pt"
         if pretrained
         else None
     )
-    units = []
-    for seed in ctx.seeds:
-        rundir = ctx.train_dir(config, seed)
-        stages = [
-            train_stage(
-                ctx,
-                rundir,
-                data,
-                seed=seed,
-                epochs_key="alex",
-                # 6603 training crystals, so the 48 basis relabellings are
-                # affordable here in a way they are not on the 847-crystal
-                # JARVIS split.
-                augment=1,
-                init_from=init,
-            )
-        ]
-        ev, metrics = eval_stages(
-            ctx, rundir, rundir / "best_model.pt", data, seed=seed
-        )
-        units.append(
-            Unit(
-                f"{config}-seed{seed}",
-                rundir,
-                stages + ev,
-                group=group,
-                seed=seed,
-                metrics=metrics,
-                history=rundir / "history.json",
-            )
-        )
-    return units
+    # augment=0, not 1: the prepared split is now stored in the
+    # primitive+Niggli basis the metrics are computed in, so there is a single
+    # canonical labelling and the 48 signed permutations would relabel away
+    # from it.  The old augment=1 was the right call only while the split held
+    # whatever cell setting Alexandria happened to ship.
+    return _split_units(
+        ctx, "alex", config, group, augment=0, init_from=init
+    )
 
 
 def _bench_alex(ctx: Ctx) -> List[Unit]:
@@ -675,10 +712,75 @@ def _angle_ablation(ctx: Ctx) -> List[Unit]:
     return units
 
 
-def _default_checkpoint(ctx: Ctx) -> Path:
+def _ablation_linegraph_alex(ctx: Ctx) -> List[Unit]:
+    """``ablation-linegraph`` on Alexandria DS-A/B."""
+    return _split_units(
+        ctx, "alex", "alex_A0", "A: line graph"
+    ) + _split_units(
+        ctx,
+        "alex",
+        "alex_nolg",
+        "B: no line graph",
+        alignn_layers=0,
+        gcn_layers=9,
+    )
+
+
+def _angle_ablation_alex(ctx: Ctx) -> List[Unit]:
+    """The A0-A6 angular suite on Alexandria DS-A/B.
+
+    Same arms, same fixed hyperparameters and same contrasts as
+    ``angle-ablation``; only the split changes.  Configs are prefixed
+    ``alex_`` so the run tree never collides with the JARVIS one.
+    """
+    units: List[Unit] = []
+    for name in sorted(ABLATIONS):
+        units += _split_units(
+            ctx, "alex", f"alex_{name}", name, ablation=name
+        )
+    return units
+
+
+def _lg_angle_matrix(ctx: Ctx, split: str) -> List[Unit]:
+    """The line-graph x bond-angle-diffusion 2x2 on one prepared split.
+
+    Four cells, from :data:`alignn.inverse.ablations.MATRIX`.  Everything not
+    under test -- hidden size, kNN, schedule, batch size, learning rate,
+    guidance, candidate policy, symmetrisation tolerance, seeds -- comes from
+    the shared builders, which is the only reason the cells can be read against
+    each other.
+
+    Two cells are configurations that already exist and are already named in
+    the manuscript: ``neither`` is Table 3's arm B and ``line graph`` is its
+    arm A, so the top row of this matrix *is* the published line-graph
+    ablation, and the bottom row extends it with the angular objective.
+
+    Six cells, not four.  Depth cannot level parameters and compute at the
+    same time -- a line-graph layer holds the same parameters as two pair
+    convolutions but runs its edge update over 5.4x as many triplets as there
+    are pairs -- so the suite carries both normalisations and reports them
+    side by side.  The two extra cells are the no-line-graph row rebuilt at
+    the compute-matched depth; the line-graph cells are shared, so this costs
+    two extra trainings rather than four.
+    """
+    units: List[Unit] = []
+    for label, cell in all_cells().items():
+        units += _split_units(
+            ctx,
+            split,
+            f"{split}_{cell['config']}",
+            label,
+            alignn_layers=cell["alignn_layers"],
+            gcn_layers=cell["gcn_layers"],
+            ablation=cell["ablation"],
+        )
+    return units
+
+
+def _default_checkpoint(ctx: Ctx, split: str = "jarvis") -> Path:
     if ctx.checkpoint:
         return Path(ctx.checkpoint)
-    return ctx.train_dir("jarvis_A0", ctx.seeds[0]) / "best_model.pt"
+    return ctx.train_dir(f"{split}_A0", ctx.seeds[0]) / "best_model.pt"
 
 
 def _pipeline_ablation(ctx: Ctx) -> List[Unit]:
@@ -702,10 +804,16 @@ def _pipeline_ablation(ctx: Ctx) -> List[Unit]:
     return units
 
 
-def _symprec_sweep(ctx: Ctx) -> List[Unit]:
-    """Choose the symmetrisation tolerance on validation, never on test."""
-    ckpt = _default_checkpoint(ctx)
-    data = ctx.data / "jarvis"
+def _symprec_sweep(ctx: Ctx, split: str = "jarvis") -> List[Unit]:
+    """Choose the symmetrisation tolerance on validation, never on test.
+
+    Split-aware because the tolerance does not transfer: it is a property of
+    the cell distribution a given split contains, and lattice-angle MAE and
+    KLD are both measured after symmetrisation.  A sweep run on JARVIS and
+    applied to Alexandria would be a hyperparameter chosen on the wrong data.
+    """
+    ckpt = _default_checkpoint(ctx, split)
+    data = ctx.data / split
     root = ctx.out("symprec")
     val_csv = root / "val" / "pred.csv"
     stages = [
@@ -714,8 +822,8 @@ def _symprec_sweep(ctx: Ctx) -> List[Unit]:
         ),
         Stage(
             "sweep",
-            _py(
-                "symmetrize_predictions.py",
+            _score_env_py(
+                "symmetrize.sh",
                 "--csv",
                 str(val_csv),
                 "--out",
@@ -895,6 +1003,65 @@ TASKS: Dict[str, Task] = {
         comparisons=dict(COMPARISONS),
         legend=dict(DESCRIPTIONS),
     ),
+    "ablation-linegraph-alex": Task(
+        "ablation-linegraph-alex",
+        "Line graph vs pair-graph depth, on Alexandria DS-A/B.",
+        "Table 3 (tab:inverse_ablation), on the larger split",
+        _ablation_linegraph_alex,
+        needs=("data-alex",),
+        comparisons={
+            "does the line graph transfer to generation": (
+                "B: no line graph",
+                "A: line graph",
+            )
+        },
+        legend={
+            "A: line graph": "three ALIGNN layers, three pair-graph "
+            "convolutions (3.79 M parameters)",
+            "B: no line graph": "no angular channel, nine pair-graph "
+            "convolutions (3.75 M parameters)",
+        },
+        default_seeds=(0,),
+    ),
+    "angle-ablation-alex": Task(
+        "angle-ablation-alex",
+        "The A0-A6 angular-diffusion suite on Alexandria DS-A/B.",
+        "the explicit bond-angle denoising extension (this branch)",
+        _angle_ablation_alex,
+        needs=("data-alex",),
+        comparisons=dict(COMPARISONS),
+        legend=dict(DESCRIPTIONS),
+        # 825 test targets against JARVIS's 103 is the power increase this
+        # split exists for; one seed per arm is what that buys at 8x the
+        # generation cost.
+        default_seeds=(0,),
+    ),
+    "lg-angle-matrix": Task(
+        "lg-angle-matrix",
+        "Line graph x bond-angle diffusion, crossed 2x2, on JARVIS "
+        "Supercon-3D.",
+        "Table 3 (tab:inverse_ablation), extended to cross both factors",
+        lambda ctx: _lg_angle_matrix(ctx, "jarvis"),
+        needs=("data-jarvis",),
+        comparisons={**MATRIX_COMPARISONS, **MATRIX_COMPUTE_COMPARISONS},
+        legend={**MATRIX_DESCRIPTIONS, **MATRIX_COMPUTE_DESCRIPTIONS},
+        select_on="structural",
+    ),
+    "lg-angle-matrix-alex": Task(
+        "lg-angle-matrix-alex",
+        "Line graph x bond-angle diffusion, crossed 2x2, on Alexandria "
+        "DS-A/B.",
+        "Table 3 (tab:inverse_ablation), both factors, on the larger split",
+        lambda ctx: _lg_angle_matrix(ctx, "alex"),
+        needs=("data-alex",),
+        comparisons={**MATRIX_COMPARISONS, **MATRIX_COMPUTE_COMPARISONS},
+        legend={**MATRIX_DESCRIPTIONS, **MATRIX_COMPUTE_DESCRIPTIONS},
+        select_on="structural",
+        # 825 test targets against JARVIS's 103 is the power this split
+        # exists for, and it comes from the test set rather than from seed
+        # replication.  Generation scales with targets and dominates the run.
+        default_seeds=(0,),
+    ),
     "pipeline-ablation": Task(
         "pipeline-ablation",
         "raw / rank / relax / full: what sampling and the force field buy.",
@@ -919,10 +1086,19 @@ TASKS: Dict[str, Task] = {
     ),
     "symprec-sweep": Task(
         "symprec-sweep",
-        "Pick the symmetrisation tolerance on the validation split.",
+        "Pick the symmetrisation tolerance on the JARVIS validation split.",
         "the symmetrisation step used before scoring the test split",
-        _symprec_sweep,
+        lambda ctx: _symprec_sweep(ctx, "jarvis"),
         needs=("bench-jarvis",),
+        default_seeds=(0,),
+    ),
+    "symprec-sweep-alex": Task(
+        "symprec-sweep-alex",
+        "Pick the symmetrisation tolerance on the Alexandria validation "
+        "split.",
+        "the symmetrisation step used before scoring the test split",
+        lambda ctx: _symprec_sweep(ctx, "alex"),
+        needs=("data-alex",),
         default_seeds=(0,),
     ),
     "leakage": Task(

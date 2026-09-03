@@ -21,9 +21,16 @@ fi
 # Optional environment switch, for setups that keep the scoring dependencies
 # separate from the training ones.
 if [ -n "${SCORE_ENV:-}" ]; then
-    # shellcheck disable=SC1091
-    source "$(conda info --base)/etc/profile.d/conda.sh"
-    conda activate "$SCORE_ENV"
+    if [ -x "$SCORE_ENV/bin/python" ]; then
+        # See task_runners/common.sh: PATH activation, because `conda` may be
+        # built for a different architecture than the node running this.
+        export PATH="$SCORE_ENV/bin:$PATH"
+        export CONDA_PREFIX="$SCORE_ENV"
+    else
+        # shellcheck disable=SC1091
+        source "$(conda info --base)/etc/profile.d/conda.sh"
+        conda activate "$SCORE_ENV"
+    fi
 fi
 
 find_compute_metrics() {

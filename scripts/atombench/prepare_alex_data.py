@@ -44,6 +44,33 @@ def hash10(values):
     return h.hexdigest()[:10]
 
 
+def canonical_cell(pmg):
+    """Primitive + Niggli-reduced cell: the basis AtomBench actually scores in.
+
+    ``compute_metrics.py`` applies exactly this pair --
+    ``get_primitive_structure()`` then
+    ``get_reduced_structure(reduction_algo="niggli")`` -- to *both* the target
+    and the prediction before every lattice metric
+    (``reduced_structure_from_poscar_text``, lines 46-50).  The database cell
+    that Alexandria happens to ship is therefore never the cell the numbers are
+    computed in, and a model trained on it is being asked to predict a basis it
+    is never scored on.
+
+    Canonicalising the training target here puts training and evaluation in one
+    basis.  It also removes the lattice-basis ambiguity that
+    ``CrystalDataset(augment=True)`` exists to paper over: once the cell is
+    canonical there is one correct labelling rather than 48 equivalent ones, so
+    the 48-fold signed-permutation augmentation would relabel *away* from the
+    scored basis and must be off.
+
+    Note this changes the atom count wherever the shipped cell was not
+    primitive -- deliberately, since that is the cell the metric compares.
+    """
+    return pmg.get_primitive_structure().get_reduced_structure(
+        reduction_algo="niggli"
+    )
+
+
 def canonicalise(pmg, symprec: float = 0.1):
     """Return (cif_raw, cif_conv, spg_raw, spg_conv). Always succeeds."""
     try:
@@ -135,6 +162,13 @@ def main():
     ap.add_argument("--val-ratio", type=float, default=0.1)
     ap.add_argument("--test-ratio", type=float, default=0.1)
     ap.add_argument("--output", required=True)
+    ap.add_argument(
+        "--canonicalize",
+        type=int,
+        default=1,
+        help="store targets in AtomBench's primitive+Niggli scoring basis "
+        "(default on; --canonicalize 0 reproduces the raw database cell)",
+    )
     args = ap.parse_args()
 
     out_dir = Path(args.output)
@@ -144,6 +178,7 @@ def main():
     print(f"loaded {len(df_all)} rows; columns: {list(df_all.columns)[:12]}")
 
     records = []
+    n_canon_failed = 0
     for row in tqdm(
         df_all.itertuples(index=False), total=len(df_all), desc="parsing"
     ):
@@ -154,6 +189,17 @@ def main():
             continue
         try:
             pmg = as_structure(getattr(row, "structure"))
+        except Exception:
+            continue
+        if args.canonicalize:
+            # Fall back to the shipped cell rather than dropping the record:
+            # the record set -- and therefore the deterministic split -- must
+            # stay byte-identical to the reference preprocessing.
+            try:
+                pmg = canonical_cell(pmg)
+            except Exception:
+                n_canon_failed += 1
+        try:
             atoms = pmg_to_atoms(pmg)
         except Exception:
             continue
@@ -185,6 +231,11 @@ def main():
         )
 
     print(f"collected {len(records)} usable entries")
+    if args.canonicalize:
+        print(
+            f"canonicalized to primitive+Niggli; {n_canon_failed} fell back "
+            "to the shipped cell"
+        )
     id_train, id_val, id_test = deterministic_split(
         len(records), args.val_ratio, args.test_ratio, args.seed
     )

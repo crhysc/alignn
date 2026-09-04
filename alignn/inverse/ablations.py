@@ -43,9 +43,6 @@ __all__ = [
     "COMPARISONS",
     "MATRIX",
     "MATRIX_COMPARISONS",
-    "MATRIX_COMPUTE",
-    "MATRIX_COMPUTE_COMPARISONS",
-    "MATRIX_COMPUTE_DESCRIPTIONS",
     "MATRIX_DESCRIPTIONS",
     "all_cells",
     "ablation_config",
@@ -191,97 +188,24 @@ MATRIX_COMPARISONS = {
     "both together, against neither": ("neither", "both"),
 }
 
-
-#: Pair-graph depth at which the no-line-graph cells match the line-graph ones
-#: on *compute* rather than on parameters.
-#:
-#: MEASURED on a GB10 over a real 64-crystal Alexandria batch (299 atoms, 1497
-#: pairs), as a full forward+backward+optimiser step, not estimated:
-#:
-#:     line graph   3/3   3.7899 M   19.9 ms/step        <- targets
-#:     both         3/3   3.8559 M   21.4 ms/step
-#:
-#:     neither         0/16   6.0607 M   18.6 ms   0.94x its target
-#:     angle diffusion 0/16   6.1658 M   21.9 ms   1.02x its target
-#:
-#: 16 is a compromise, and deliberately one number rather than two.  Matched
-#: individually the two cells want different depths -- 18 without the angular
-#: objective and 15 with it, because the objective carries its own cost -- but
-#: then the two cells of the no-line-graph row would differ in depth, and the
-#: angular contrast *within* that row would be confounded with a three-layer
-#: depth change.  One depth keeps the factorial clean at the price of matching
-#: compute to 6% instead of 2%.
-COMPUTE_MATCHED_GCN = 16
-
-#: The same 2x2, with COMPUTE held level instead of parameters.
-#:
-#: Depth cannot normalise both at once.  A line-graph layer holds the same
-#: parameters as two pair convolutions but runs its edge update over triplets,
-#: which outnumber pairs 5.4 to 1 on a real batch -- so the line graph costs
-#: 1.50x per step at equal parameters, and buying that back with pair depth
-#: costs +59.9% parameters.  The two matrices carry the two confounds:
-#:
-#:   MATRIX          parameters level (+-1.03%), line-graph cells get 1.5x the
-#:                   compute.  A line-graph win could be the extra compute.
-#:   MATRIX_COMPUTE  compute level (+-6%), no-line-graph cells get 1.6x the
-#:                   parameters.  A line-graph win is then the stronger claim,
-#:                   but a line-graph loss becomes ambiguous.
-#:
-#: Run both.  They share their two line-graph cells, so the pair costs only two
-#: extra trainings rather than four.
-MATRIX_COMPUTE: Dict[str, Dict] = {
-    "neither (compute)": {
-        "config": "nolg_d16",
-        "ablation": "A0",
-        "alignn_layers": 0,
-        "gcn_layers": COMPUTE_MATCHED_GCN,
-    },
-    "line graph": dict(MATRIX["line graph"]),
-    "angle diffusion (compute)": {
-        "config": "nolg_ad_d16",
-        "ablation": "A3",
-        "alignn_layers": 0,
-        "gcn_layers": COMPUTE_MATCHED_GCN,
-    },
-    "both": dict(MATRIX["both"]),
-}
-
-MATRIX_COMPUTE_DESCRIPTIONS: Dict[str, str] = {
-    "neither (compute)": "no angular channel; pair-graph depth raised to "
-    f"{COMPUTE_MATCHED_GCN} so the step cost matches the line-graph cells "
-    "instead of the parameter count",
-    "angle diffusion (compute)": "the angular denoising objective with no "
-    f"line graph, at the same compute-matched depth of "
-    f"{COMPUTE_MATCHED_GCN}",
-}
-
-MATRIX_COMPUTE_COMPARISONS = {
-    "line graph, without angle diffusion (compute-matched)": (
-        "neither (compute)",
-        "line graph",
-    ),
-    "line graph, with angle diffusion (compute-matched)": (
-        "angle diffusion (compute)",
-        "both",
-    ),
-    "angle diffusion, without a line graph (compute-matched)": (
-        "neither (compute)",
-        "angle diffusion (compute)",
-    ),
-}
+#: Known, accepted limitation of the depth-matched budget above: it is
+#: parameter-matched, not compute-matched.  A line-graph layer holds the same
+#: parameters as two pair convolutions but runs its edge update over the
+#: triplet set, which on a real 64-crystal Alexandria batch outnumbers the
+#: pairs 5.4 to 1 -- measured on a GB10, the line-graph cells (`line graph`,
+#: `both`) cost 1.50x the wall-clock per training step of the no-line-graph
+#: ones (`neither`, `angle diffusion`) at this matched parameter count.
+#: Levelling compute instead would need a second, differently-depthed 2x2 and
+#: doubles the run count for a difference this harness reports more simply:
+#: analyze.py sums each cell's own measured wall-clock into GPU-hours, so the
+#: asymmetry is visible as a number next to every result rather than
+#: papered over or re-run away.
 
 
 def all_cells() -> Dict[str, Dict]:
-    """Every distinct configuration both matrices need, keyed by cell label.
-
-    The two matrices share their line-graph cells, so this is six entries, not
-    eight -- which is why running both normalisations costs two extra
-    trainings rather than four.
-    """
-    cells = dict(MATRIX)
-    for label, cell in MATRIX_COMPUTE.items():
-        cells.setdefault(label, cell)
-    return cells
+    """All four cells, keyed by label.  Thin wrapper so callers do not care
+    whether the matrix is one dict or a union of several."""
+    return dict(MATRIX)
 
 
 def ablation_config(name: str) -> Dict:

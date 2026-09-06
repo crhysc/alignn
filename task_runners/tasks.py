@@ -383,6 +383,11 @@ def generate_stage(
         ctx.device,
         "--save-candidates",
         str(out_csv.with_name("candidates.json")),
+        # Every sampled structure, pre-relaxation.  A few MB per run, and it
+        # is what a force-field-free benchmark scores; see
+        # scripts/atombench/raw_from_candidates.py.
+        "--save-raw-candidates",
+        str(out_csv.with_name("raw_candidates.csv")),
     )
     keep = cfg.get("prescreen_keep")
     if keep and cfg["relax"] != "none":

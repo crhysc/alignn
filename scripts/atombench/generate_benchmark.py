@@ -91,6 +91,15 @@ def main():
         default=None,
         help="only use the first N targets (for smoke tests)",
     )
+    ap.add_argument(
+        "--save-raw-candidates",
+        default=None,
+        help="CSV path: write EVERY sampled candidate (id, candidate index, "
+        "diverged flag, POSCAR) before any prescreen or relaxation.  This is "
+        "the generator's own output; without it the pre-relaxation "
+        "structures are never on disk and a force-field-free benchmark "
+        "needs a full regeneration (learned the hard way, 2026-09-06).",
+    )
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--use-ema", type=int, default=1)
@@ -147,6 +156,13 @@ def main():
         chunks.append(cur)
 
     candidates = [[] for _ in items]
+    raw_writer = raw_fh = None
+    if args.save_raw_candidates:
+        raw_path = Path(args.save_raw_candidates)
+        raw_path.parent.mkdir(parents=True, exist_ok=True)
+        raw_fh = raw_path.open("w", newline="")
+        raw_writer = csv.writer(raw_fh)
+        raw_writer.writerow(["id", "candidate", "diverged", "poscar"])
     # Kept only as a last resort: if every candidate of some target diverged,
     # that target still needs a row in the CSV, and a finite-but-worthless
     # structure scores badly, where an absent one would take the whole
@@ -174,7 +190,13 @@ def main():
         )
         div = out.get("diverged")
         div = [False] * len(chunk) if div is None else div.tolist()
-        for (idx, _c, _it), a, bad in zip(chunk, atoms, div):
+        for (idx, c, _it), a, bad in zip(chunk, atoms, div):
+            if raw_writer is not None:
+                # Before anything touches it: this row IS the diffusion
+                # model's output for (target, candidate).
+                raw_writer.writerow(
+                    [items[idx]["material_id"], c, int(bool(bad)), poscar_field(a)]
+                )
             if bad:
                 # The reverse trajectory left the reals for this candidate.
                 # It is not a structure and must not be scored as one.
@@ -188,6 +210,9 @@ def main():
             flush=True,
         )
 
+    if raw_fh is not None:
+        raw_fh.close()
+        print(f"  raw candidates -> {args.save_raw_candidates}", flush=True)
     if n_diverged:
         empty = [i for i, c in enumerate(candidates) if not c]
         for i in empty:

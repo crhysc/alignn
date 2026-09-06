@@ -1,6 +1,14 @@
 """Noise processes for ALIGNN-CSP.
 
-Two coupled processes run on the same timestep index ``t``:
+Up to three processes run on the same timestep index ``t``.  They share that
+``t`` and nothing else: each draws its own independent noise, so the forward
+kernel factorises,
+
+    q(X_t | X_0) = q_L(x_t | x_0) q_F(F_t | F_0) q_Theta(Theta_t | Theta_0),
+
+which is a statement about the *corruption* only.  The reverse model is joint:
+one denoiser evaluation sees all three current states and emits all three
+predictions.
 
 **Lattice** — a lattice matrix ``L`` (rows are lattice vectors, so
 ``cart = frac @ L``) is only defined up to a global rotation: under
@@ -19,13 +27,26 @@ score-based wrapped-normal process: ``f_t = w(f_0 + sigma_t * z)``
 with a geometric sigma schedule.  The network predicts the *sigma-scaled*
 score, which tends to ``-z`` as sigma -> 0 and to ``0`` as the distribution
 approaches uniform, and so is well conditioned at both ends.
+
+**Redundant bond-angle field** -- optional, and off unless the denoiser runs
+with ``angle_mode="independent"``.  A persistent set of triplets carries a
+bond angle each, normalised to *turns* ``phi = theta / 2pi`` so that it has
+unit period exactly like a fractional-coordinate component.  It is then
+corrupted by the *same* wrapped-normal VE process as the coordinates --
+``phi_t = w(phi_0 + sigma^Theta_t z)``, target the sigma-scaled wrapped-normal
+score -- with its own sigma ladder (defaulting to the coordinate one, since
+both variables have unit period) and, crucially, its own independent noise
+draw.  ``Theta_0 = g(F_0, L_0)`` holds at clean data and nowhere else: after
+corruption ``Theta_t`` and ``g(F_t, L_t)`` disagree, and that intermediate
+inconsistency is the point.  Only ``(F_0, L_0)`` defines the generated
+crystal; the angular latent is discarded at readout.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 
@@ -76,6 +97,19 @@ def _sym_funm(m: torch.Tensor, fn) -> torch.Tensor:
         evals, evecs = torch.linalg.eigh(md.cpu())
         evals, evecs = evals.to(md.device), evecs.to(md.device)
     out = evecs @ torch.diag_embed(fn(evals)) @ evecs.transpose(-1, -2)
+    if not torch.isfinite(out).all():
+        # The same solver, failing the other way: cuSOLVER can return a
+        # non-convergent decomposition *without* raising, and a lattice this
+        # is asked about is very often exactly the degenerate case it
+        # struggles with -- a cubic cell has one eigenvalue of multiplicity
+        # three, and cubic is 45 percent of this benchmark's split.  A finite
+        # symmetric input cannot produce a non-finite result under an exact
+        # decomposition, so this is the solver talking, not the data, and the
+        # CPU path settles it.  Costs nothing when it does not fire.
+        evals, evecs = torch.linalg.eigh(md.cpu())
+        out = (
+            evecs @ torch.diag_embed(fn(evals)) @ evecs.transpose(-1, -2)
+        ).to(md.device)
     return out.to(m.dtype)
 
 
@@ -130,14 +164,40 @@ def wrapped_normal_score(
     return -(weights * u).sum(dim=-1) / sigma
 
 
+def _geometric_ladder(
+    sigma_min: float, sigma_max: float, num_steps: int
+) -> torch.Tensor:
+    """Geometric sigma ladder, length ``num_steps + 1``; index 0 unused."""
+    sigmas = torch.exp(
+        torch.linspace(
+            math.log(sigma_min),
+            math.log(sigma_max),
+            num_steps,
+            dtype=torch.float64,
+        )
+    ).float()
+    return torch.cat([torch.zeros(1), sigmas])
+
+
 @dataclass
 class DiffusionSchedule:
-    """Coupled DDPM (lattice) and VE score (coordinates) schedules."""
+    """DDPM (lattice) and wrapped-normal VE (coordinates, angles) schedules.
+
+    The three channels index the same ``t``.  ``angle_sigma_min`` /
+    ``angle_sigma_max`` default to the coordinate values, which is the right
+    default rather than a lazy one: the angular state is stored in turns, so
+    like each fractional-coordinate component it has unit period, and a
+    dimensionless ladder transfers exactly.  They are separate fields anyway
+    so the angular schedule can be tuned or ablated without touching the
+    architecture.
+    """
 
     num_steps: int = 1000
     sigma_min: float = 0.005
     sigma_max: float = 0.5
     cosine_s: float = 0.008
+    angle_sigma_min: Optional[float] = None
+    angle_sigma_max: Optional[float] = None
 
     def __post_init__(self):
         t = torch.arange(self.num_steps + 1, dtype=torch.float64)
@@ -159,18 +219,28 @@ class DiffusionSchedule:
         self.alphas = 1.0 - self.betas
 
         # Geometric sigma ladder for the torus process; index 0 is unused.
-        sigmas = torch.exp(
-            torch.linspace(
-                math.log(self.sigma_min),
-                math.log(self.sigma_max),
-                self.num_steps,
-                dtype=torch.float64,
-            )
-        ).float()
-        self.sigmas = torch.cat([torch.zeros(1), sigmas])  # (T+1,)
+        self.sigmas = _geometric_ladder(
+            self.sigma_min, self.sigma_max, self.num_steps
+        )  # (T+1,)
+        # The angular channel's own ladder. ``None`` means "the coordinate
+        # one", recorded explicitly so a checkpoint reconstructs the schedule
+        # it was trained with rather than inheriting a later default.
+        if self.angle_sigma_min is None:
+            self.angle_sigma_min = self.sigma_min
+        if self.angle_sigma_max is None:
+            self.angle_sigma_max = self.sigma_max
+        self.angle_sigmas = _geometric_ladder(
+            self.angle_sigma_min, self.angle_sigma_max, self.num_steps
+        )  # (T+1,)
 
     def to(self, device):
-        for name in ("alpha_bar", "betas", "alphas", "sigmas"):
+        for name in (
+            "alpha_bar",
+            "betas",
+            "alphas",
+            "sigmas",
+            "angle_sigmas",
+        ):
             setattr(self, name, getattr(self, name).to(device))
         return self
 
@@ -193,3 +263,24 @@ class DiffusionSchedule:
         f_t = wrap_frac(f0 + sigma * z)
         target = wrapped_normal_score(f_t - f0, sigma)
         return f_t, target
+
+    def noise_angle(
+        self, theta0_turns: torch.Tensor, t_triplet: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Corrupt the redundant bond-angle field; ``(P,) -> (P,), (P,)``.
+
+        ``theta0_turns`` is the clean angular state in turns, one entry per
+        *persistent* triplet, and ``t_triplet`` is that triplet's crystal's
+        timestep.  The draw here is independent of the ones inside
+        :meth:`noise_lattice` and :meth:`noise_frac`: that independence is
+        the whole content of "the bond-angle field is its own channel".
+
+        The target is the sigma-scaled wrapped-normal score, exactly as for
+        the fractional coordinates -- the unit-period representation is what
+        lets the same estimator serve both.
+        """
+        sigma = self.angle_sigmas[t_triplet]
+        z = torch.randn_like(theta0_turns)
+        theta_t = wrap_frac(theta0_turns + sigma * z)
+        target = wrapped_normal_score(theta_t - theta0_turns, sigma)
+        return theta_t, target

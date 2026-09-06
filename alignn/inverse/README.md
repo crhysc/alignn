@@ -168,7 +168,295 @@ because it uses the spawn start method the caller must then be under an
 > The step count trades speed for fidelity. The models were trained at 1000
 > steps; whether 200 or 50 preserves benchmark quality has not been measured.
 
-## Explicit bond-angle diffusion — reference
+## The redundant bond-angle field — reference
+
+> **Scope.** This section describes the current proposed model,
+> `angle_mode="independent"`. The section after it describes the earlier arm,
+> `angle_mode="derived_aux"`, which is kept reproducible and is still a
+> scientifically useful baseline — preliminary reconstruction results say even
+> that weaker angular inductive bias improves nearly every benchmark. The two
+> are different models and the distinction is load-bearing, so read the mode
+> name, not the word "angle", when interpreting a run.
+
+### What changed, in one paragraph
+
+The earlier arm could not diffuse bond angles, only supervise them. Its target
+was read off the `(F, L)` corruption on whatever triplet set the current
+geometry happened to imply, because under a geometry-defined triplet rule
+there is no persistent variable to run a forward process on. The current model
+removes that obstacle by decoupling the *set* of angular variables from the
+geometry: a persistent triplet index, built once from atom counts alone,
+carries one angular variable each for a whole trajectory. Bond angles then
+become a genuine third diffusion state.
+
+### The state
+
+```
+X_t = (x_t , F_t , Θ_t)
+```
+
+`x_t` is the existing six-dimensional lattice representation, `F_t` the
+existing fractional coordinates, `Θ_t` the bond-angle field. At clean data
+
+```
+Θ_0 = g(F_0 , L_0)
+```
+
+and nowhere else. After corruption `Θ_t ≠ g(F_t, L_t)`, and that intermediate
+inconsistency is deliberate — it is exactly the disagreement the reverse model
+is being asked to resolve.
+
+**`Θ` is not a new physical degree of freedom.** It is a *redundant stochastic
+representation of geometry the crystal already has*. The crystal is defined by
+`(L_0, F_0)` and by nothing else.
+
+### Independent forward corruption
+
+The forward kernel factorises:
+
+```
+q(X_t | X_0) = q_L(x_t | x_0) · q_F(F_t | F_0) · q_Θ(Θ_t | Θ_0)
+```
+
+Three channels, one shared graph-level timestep `t`, three independent noise
+draws. This is a statement about the *corruption* only; it implies nothing
+about the reverse model, which is emphatically joint.
+
+The angular state is stored in **turns**, `φ = θ / 2π`, so it has unit period
+exactly like a fractional-coordinate component and the wrapped-normal
+machinery already in `diffusion.py` serves it unchanged:
+
+```
+φ_t   = w(φ_0 + σ^Θ_t z) ,     z ~ N(0, 1)
+target = σ^Θ_t ∇ log q(φ_t | φ_0)      the σ-scaled wrapped-normal score
+```
+
+Clean physical bond angles occupy `φ_0 ∈ [0, 1/2]`; noisy `φ_t` is under no
+obligation to stay there, and forcing it back would be a projection.
+
+`angle_sigma_min` / `angle_sigma_max` default to the coordinate ladder
+(0.005 → 0.5). That is a principled default rather than a lazy one: both
+variables have unit period, so a dimensionless ladder transfers exactly, and
+choosing a different angular scale merely because radians have different units
+would be arbitrary. They are separate configuration fields so the schedule can
+be tuned or ablated later without touching the architecture. *Independent
+channel* means independent noise, not necessarily a different schedule.
+
+The precedents are FoldingDiff [FoldingDiff] for diffusing internal angles
+directly and Torsional Diffusion [TorsDiff] for wrapped-normal score matching
+on an angular torus.
+
+### The persistent triplet field
+
+`dense_triplet_index()` builds the full line graph of the dense ordered pair
+graph — `_line_graph_edges(..., allowed=None)` — once per batch or per
+sampling trajectory. A triplet's identity is the ordered pair of parent-edge
+indices `(lg_src, lg_dst)`. Nothing in that construction reads a distance, a
+cutoff or a neighbour rank, so:
+
+```
+the number and identity of angular variables are fixed for a whole trajectory
+```
+
+which is precisely what the earlier arm could not provide.
+
+**Cost, measured rather than feared.** A dense `N²` pair graph gives `O(N³)`
+triplets, which sounds alarming and is not, because these cells are small. The
+JARVIS Supercon-3D training split has a median of 4 atoms per cell and a
+maximum of 18; Alexandria DS-A/B has a median of 4 and a maximum of 10. On a
+real 64-crystal JARVIS batch (262 atoms, 1324 pairs):
+
+| | triplets |
+|---|---|
+| derived arm (`A3`, radius `r_c` = 5 Å) at that geometry | 8124 |
+| persistent field (`B3`) | 8722 |
+
+That is **1.07x**, and one `(P, 256)` float32 activation is 8.5 MiB. The
+persistent field is not meaningfully more expensive than the geometric one
+here; it is only unboundedly more expensive in the limit of large cells, which
+this benchmark does not contain. Re-measure before moving to larger cells —
+and if it ever does bite, note that reintroducing a geometry-dependent
+membership rule to save memory would quietly undo the persistence the whole
+construction exists to provide. Prune some other way, or say the model does
+not scale.
+
+### Smooth relevance keeps its formula and changes its job
+
+The DimeNet envelope and the ReaxFF product gate are unchanged:
+
+```
+s_ij  = u(r_ij ; r_c)           from the current (F_t, L_t)
+s_ijk = s_ji · s_jk
+```
+
+What changes is what they *mean*. They no longer decide whether an angular
+variable exists; they gate how strongly it participates in the ALIGNN
+messages:
+
+```
+Θ_ijk,t exists for the complete persistent triplet set
+s_ijk,t controls how strongly that state participates
+```
+
+A triplet at `s_ijk = 0` is still in `Θ_t` and still carries a score target;
+its message contribution is simply zero. No `allowed=` mask is applied in this
+mode, ever. The test suite sweeps an atom through `r_c` and asserts the state
+count is *constant* while weights fall smoothly to zero — the mirror image of
+the legacy arm's test, which asserted that triplets are inserted and deleted
+without a jump.
+
+### The joint reverse model
+
+One shared forward pass:
+
+```
+D(x_t , F_t , Θ_t , t , c)  →  (ε_lattice , ε_frac , ε_angle)
+```
+
+No cross-attention, no second GNN, no separate angular denoiser. ALIGNN's own
+hierarchy already carries both directions, and the implementation uses it:
+
+```
+Θ_t → z → y → h → ε_frac , ε_lattice        the line-graph convolution
+F_t, L_t → y → z → ε_angle                  the same convolution, reversed
+```
+
+`z` starts from the diffused state (encoded periodically — see below), `y`
+from the pair geometry, `h` from species, timestep, lattice and conditioning.
+`WeightedALIGNNConv` needed no changes; the dependency in both directions is
+asserted by gradient tests rather than by argument.
+
+**The state is encoded periodically.** `TurnHarmonics` gives
+`[sin(2πkφ), cos(2πkφ)]` for `k = 1..8`. The geometric encoders — the cosine
+RBF and `FourierAngular` — both pass through `acos`, which folds the circle in
+half. That is right for a physical bond angle in `[0, π]` and wrong for a
+state that noise can carry anywhere on the circle, so the independent channel
+does not use them. They remain for the legacy and basis arms.
+
+### No consistency loss, no projection
+
+There is deliberately **no** `‖Θ_t − g(F_t, L_t)‖²` term, no replacement of
+`Θ_t` by the geometric angle during sampling, and no averaging of the two. The
+clean training distribution already establishes their relationship through
+`Θ_0 = g(F_0, L_0)`, and the question under test is whether the joint reverse
+model can exploit and reconstruct correlations among *independently corrupted*
+redundant representations. Penalising the disagreement would answer a
+different question. A consistency penalty is available later as its own
+ablation; it is not a component of the proposed model.
+
+`evaluate.angular_consistency()` *measures* the disagreement as a function of
+reverse timestep, which is the most direct observable the construction offers
+— do the two representations spontaneously reconcile during denoising? It is a
+diagnostic and never a training signal.
+
+### Sampling, and what comes out
+
+The sampler carries `(x_lat, frac, theta)` through every step. The angular
+prior is `torch.rand(n_triplets)`, uniform on its own domain and drawn
+independently of the coordinate prior. Each substep makes **one** denoiser
+call on the whole current joint state and uses all three predictions from it;
+evaluating one channel, mutating it, and then evaluating another would mean
+the two transitions came from different states. Classifier-free guidance
+applies to the angular prediction exactly as to the structural ones.
+
+`sample()` returns the physical result and nothing else:
+
+```python
+{"frac": ..., "lattice": ..., "natoms": ...}
+```
+
+`return_latents=True` additionally exposes `theta_state` and `triplet_index`
+for mechanism diagnostics. No structure-building code reads them. `Θ_0` is
+discarded; `F_0, L_0` are not projected onto it, and it is not used to
+reconstruct anything.
+
+### The arms
+
+| arm | state | angular channel | coupling |
+|---|---|---|---|
+| `B0` | `F, L` | none; angles are ordinary ALIGNN features | — |
+| `B1` | `F, L` | derived auxiliary target (= `A3`) | `Θ → y → h` |
+| `B2` | `F, L, Θ` | independent diffusion state | **severed** |
+| `B3` | `F, L, Θ` | independent diffusion state | full |
+
+`B0` and `B1` are *identical* to `A0` and `A3`, not merely similar, so the two
+suites cannot drift apart.
+
+The comparison of primary interest is **`B1` vs `B3`**: does promoting bond
+angles from a derived auxiliary target to an actual member of the stochastic
+state buy anything beyond the supervision itself? The mechanistic comparison
+is **`B2` vs `B3`**: is cross-representation coupling doing the work, or would
+any second denoising task on a shared trunk have done the same? In `B2` the
+`Θ → pair/atom` forward path is zeroed while `(F, L) → ε_angle` survives, so
+it isolates architecture from shared-loss effects.
+
+Secondary controls, none of which is a fifth arm:
+
+* **smooth topology alone** is `A2`, which already exists;
+* **supervision relevance** is `--angle-loss-weighting {uniform,relevance}` on
+  `B3`. Message relevance and supervision relevance are separate design
+  choices and one switch must never move both; neither ever changes which
+  angular variables exist;
+* **state representation** is `--angle-state-basis` / `--angle-state-harmonics`.
+
+```bash
+python -m alignn.inverse.train_csp --data-dir <split> --output <run> \
+    --ablation B3 --select-on structural \
+    --angle-loss-weighting relevance --angle-weight 1.0
+```
+
+`--select-on structural` matters for the same reason it did for the A suite:
+the trained total is `lat + 10·frac + ang`, so arms with and without an
+angular term would otherwise select their checkpoints by different criteria.
+
+### Confounds and threats to validity
+
+**Parameter counts are close but not exactly matched.** `B1` builds the
+geometric angle encoder (40 cosine-RBF bins → 128) and `B3` builds the state
+encoder (16 harmonics → 128) instead, so `B3` has 3072 parameters *fewer*.
+Measured at the production width: `B1` 3.856M, `B3` 3.853M, a difference of
+0.08%. `--angle-state-harmonics 20` matches them exactly if a comparison needs
+that; the default 8 was chosen for the representation rather than for the
+arithmetic. Report whichever was used.
+
+**`B0` vs `B1` still crosses topology**, exactly as `A0` vs `A3` did, which is
+what `A2` exists to separate. `B1`, `B2` and `B3` all hold topology fixed at
+the smooth setting, so the comparisons that carry the claim are clean.
+
+**`angle_weight` is unswept**, at 1.0. "Coequal diffusion state" is a claim
+about the process, not about three mean-squared errors having the same
+numerical scale; the weights are ordinary hyperparameters. A flat result at
+one weight is weak evidence.
+
+**The angular loss will fall in the angular arms by construction** — it is a
+new term being optimised. What is worth reading is the per-noise-level report
+in the training log, which now prints the angular score against its own
+predict-zero baseline, because unlike the legacy auxiliary regression this
+channel is a genuine score-matching problem with a baseline to beat.
+
+**A negative result is publishable and cheap to reach.** If `B3 ≈ B1`, the
+angular *state* buys nothing over angular supervision and the honest
+conclusion is that the earlier, simpler arm was the right one. If `B3 ≈ B2`,
+the gain is generic auxiliary supervision and the cross-representation claim
+fails even if the benchmark number improves.
+
+## Legacy — derived angular auxiliary objective (`angle_mode="derived_aux"`)
+
+> **Scope.** Everything below describes the *earlier* angular arm, in which
+> bond angles are an explicit denoising **target** derived from the `(F, L)`
+> corruption rather than a diffusion **state**. It is preserved, unmodified in
+> behaviour and reachable as `angle_mode="derived_aux"` (or `A1`/`A3`/`A4`/`A6`,
+> or an old `angle_diffusion=True` checkpoint), because preliminary
+> reconstruction results indicate that even this weaker angular inductive bias
+> improves nearly every benchmark, and that result must stay reproducible.
+>
+> The current model is the section above. One claim below is now historically
+> scoped rather than true in general — Deviation 1, which argues that a crystal
+> cannot carry a persistent angular state — and it is annotated in place.
+>
+> **Addition 2 (continuously weighted topology) applies to both models** and is
+> not legacy. Only its *role* differs: here the envelope decides triplet
+> membership; there it gates message strength over a fixed variable set.
 
 > **Written by Claude (Anthropic)** on the `angle-diffusion` branch, at the
 > request of the repository owner. This section is meant as the working reference for
@@ -391,16 +679,27 @@ L_ang = Σ_T  s_ijk · SmoothL1_β( wrap( δ̂ − δ ) )  /  Σ_T  s_ijk ,   β
 added to the existing objective with a fixed weight `angle_weight` (default
 1.0, alongside `frac_weight` 10.0 and `lattice_weight` 1.0).
 
-#### Deviation 1 (important, and unavoidable) — the angular state is induced, not persistent
+#### Deviation 1 (important) — the angular state is induced, not persistent
 
-**This is the main methodological caveat of the branch and should be stated in
-any write-up.** FoldingDiff can diffuse a genuinely persistent `Θ_t` because a
-protein backbone's internal-coordinate list is *fixed*: residue *i* always has
-the same three angles, so the angles are legitimate independent state
-variables. A crystal being denoised from noise has no such list — the set of
-triplets is a *function of the coordinates* and changes as they move. There is
-therefore no independent angular variable to noise, and no forward process
-`q(Θ_t | Θ_0)` to write down.
+> **Superseded, and worth understanding why.** The argument below is correct
+> *about this arm* and is no longer correct in general. It concludes that a
+> crystal cannot carry a persistent angular state because its triplet set is a
+> function of the coordinates. That is true only while the triplet set is
+> defined geometrically. The current model breaks the premise instead of the
+> conclusion: it defines a broad, persistent triplet index from atom counts
+> alone and demotes the geometric relevance to a message gate, at which point
+> `q(Θ_t | Θ_0)` is perfectly well defined. See the section above. The
+> paragraphs below stand as the accurate description of the `derived_aux` arm.
+
+**This is the main methodological caveat of this arm and should be stated in
+any write-up of it.** FoldingDiff can diffuse a genuinely persistent `Θ_t`
+because a protein backbone's internal-coordinate list is *fixed*: residue *i*
+always has the same three angles, so the angles are legitimate independent
+state variables. A crystal being denoised from noise has no such list under a
+geometry-defined triplet rule — the set of triplets is a *function of the
+coordinates* and changes as they move. There is therefore no independent
+angular variable to noise, and no forward process `q(Θ_t | Θ_0)` to write
+down.
 
 **What we do instead, and why.** The angular *target* is computed on the
 triplet representation that exists at the current step. Angles remain an
@@ -416,7 +715,9 @@ SDE with no literature standing.
 independent diffusion loss with its own ELBO interpretation; it is a
 geometrically-structured auxiliary objective on the same forward process. Any
 claim in a paper should be phrased as "explicit angular supervision derived
-from the joint process", not "we diffuse angles".
+from the joint process", not "we diffuse angles". That phrasing restriction
+applies to this arm only; `angle_mode="independent"` does diffuse angles, and
+conflating the two in a write-up would misdescribe both.
 
 #### Deviation 2 (ours) — fixed periodic-image identity for the target
 
@@ -573,11 +874,13 @@ repository's own three-body cutoff of 3.5 Å; and it matches DimeNet's
 molecular cutoff. It is a free parameter and should be held fixed across every
 arm of a comparison.
 
-### The arms
+### The arms (A suite)
 
 Each arm is a keyword dict in `alignn/inverse/ablations.py`. They differ only
 in the switches named; width, depth, schedule, optimiser, splits and seeds come
-from the training script and must be identical across a comparison.
+from the training script and must be identical across a comparison. The B suite
+— the arms that make bond angles a diffusion state — is described in the
+section above.
 
 #### A0 — baseline
 

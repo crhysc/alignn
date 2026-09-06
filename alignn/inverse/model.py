@@ -71,7 +71,16 @@ class ALIGNNCSP(nn.Module):
         cond_values: Optional[Dict] = None,
         cond_masks: Optional[Dict] = None,
         pair_index=None,
+        theta_state: Optional[torch.Tensor] = None,
+        triplet_index=None,
     ) -> Dict[str, torch.Tensor]:
+        """Encode the conditioning, then denoise the whole current state.
+
+        ``theta_state`` and ``triplet_index`` are the redundant bond-angle
+        field and its persistent index; they pass straight through, because
+        every decision about them belongs to the denoiser and none of it
+        belongs in this wrapper.
+        """
         cond_emb = None
         if cond_masks is not None:
             cond_emb = self.encode_conditioning(cond_values or {}, cond_masks)
@@ -85,6 +94,8 @@ class ALIGNNCSP(nn.Module):
             t=t,
             cond_embedding=cond_emb,
             pair_index=pair_index,
+            theta_state=theta_state,
+            triplet_index=triplet_index,
         )
 
 

@@ -1,6 +1,10 @@
-"""Tests for the angular diffusion channel and the smooth line-graph topology.
+"""Tests for the legacy derived-angle arm and the smooth line-graph topology.
 
-These cover section 10 of the design brief:
+The redundant bond-angle *field* -- angles as an independently diffused state
+-- is covered by ``test_inverse_angle_state.py``.  What is tested here is the
+arm that came before it and is kept reproducible: an angular objective whose
+target is derived from the ``(F, L)`` corruption on whatever triplet set the
+current geometry implies.
 
 * the angular corruption respects angular periodicity,
 * the cutoff envelope and its first two derivatives vanish at ``r_c``,
@@ -18,17 +22,22 @@ import math
 import pytest
 import torch
 
-from alignn.inverse.ablations import ABLATIONS, ablation_config
+from alignn.inverse.ablations import ablation_config, ablation_names
 from alignn.inverse.angles import (
     CutoffPolynomial,
-    angle_denoising_loss,
-    angular_denoising_target,
     bond_angle,
+    derived_angle_loss,
+    derived_angular_target,
     triplet_relevance,
     wrap_angle,
 )
 from alignn.inverse.data import Normalizer
-from alignn.inverse.denoiser import ALIGNNCSPDenoiser, dense_pair_index
+from alignn.inverse.denoiser import (
+    ALIGNNCSPDenoiser,
+    dense_pair_index,
+    dense_triplet_index,
+    resolve_angle_mode,
+)
 from alignn.inverse.diffusion import DiffusionSchedule, wrap_frac
 from alignn.inverse.model import ALIGNNCSP
 from alignn.inverse.sample import sample
@@ -79,6 +88,28 @@ def _batch(seed=0, natoms=(3, 2), cell=4.0):
     }
 
 
+def _angle_state_kwargs(model, batch, seed=0):
+    """The angular inputs an independent-mode model requires, or nothing.
+
+    Only the B arms need them; supplying them here keeps every test that
+    sweeps over *all* named ablations able to call one model the same way.
+    """
+    if getattr(model, "angle_mode", "off") != "independent":
+        return {}
+    pair_index = dense_pair_index(batch["natoms"])
+    triplet_index = dense_triplet_index(
+        pair_index, num_nodes=int(batch["frac"].shape[0])
+    )
+    gen = torch.Generator().manual_seed(seed)
+    return {
+        "pair_index": pair_index,
+        "triplet_index": triplet_index,
+        "theta_state": torch.rand(
+            triplet_index[0].shape[0], generator=gen
+        ),
+    }
+
+
 def _forward(model, batch, t=25):
     return model(
         frac=batch["frac"],
@@ -88,6 +119,7 @@ def _forward(model, batch, t=25):
         natoms=batch["natoms"],
         node_graph_id=batch["node_graph_id"],
         t=torch.full((len(batch["natoms"]),), t, dtype=torch.long),
+        **_angle_state_kwargs(model, batch),
     )
 
 
@@ -107,8 +139,8 @@ def test_wrap_angle_is_periodic_and_in_range():
 def test_angle_loss_is_wrapped():
     """A residual of 2*pi is no error at all."""
     pred = torch.tensor([1.0, 2.0])
-    zero = angle_denoising_loss(pred, pred)
-    wrapped = angle_denoising_loss(pred + 2 * math.pi, pred)
+    zero = derived_angle_loss(pred, pred)
+    wrapped = derived_angle_loss(pred + 2 * math.pi, pred)
     assert float(zero) == pytest.approx(0.0, abs=1e-6)
     assert float(wrapped) == pytest.approx(0.0, abs=1e-6)
 
@@ -119,7 +151,7 @@ def test_angular_target_vanishes_without_corruption():
     model = ALIGNNCSPDenoiser(**SMALL, **ablation_config("A3"))
     out = _forward(model, b)
     aux = out["angle"]
-    target = angular_denoising_target(
+    target = derived_angular_target(
         aux["theta_t"],
         b["frac"],
         b["lattice"],
@@ -152,7 +184,7 @@ def test_angular_target_matches_a_hand_computed_rotation():
         "node_graph_id": torch.zeros(3, dtype=torch.long),
     }
     aux = _forward(model, b)["angle"]
-    target = angular_denoising_target(
+    target = derived_angular_target(
         aux["theta_t"],
         clean,
         lattice,
@@ -299,7 +331,7 @@ def test_gated_message_ignores_a_zero_weight_edge():
 
 
 # ── periodicity of the model itself ──────────────────────────────────────
-@pytest.mark.parametrize("name", sorted(ABLATIONS))
+@pytest.mark.parametrize("name", ablation_names())
 def test_output_is_invariant_to_lattice_translations(name):
     """Adding whole cells to the coordinates must change nothing."""
     b = _batch(seed=1)
@@ -313,7 +345,7 @@ def test_output_is_invariant_to_lattice_translations(name):
     assert torch.allclose(a["eps_lattice"], c["eps_lattice"], atol=1e-5)
 
 
-@pytest.mark.parametrize("name", sorted(ABLATIONS))
+@pytest.mark.parametrize("name", ablation_names())
 def test_coordinate_score_is_invariant_to_a_global_shift(name):
     """A rigid translation of the crystal is not a change of structure."""
     b = _batch(seed=2)
@@ -392,7 +424,7 @@ def test_a4_cuts_the_angular_coupling():
 
 
 # ── end-to-end ───────────────────────────────────────────────────────────
-@pytest.mark.parametrize("name", sorted(ABLATIONS))
+@pytest.mark.parametrize("name", ablation_names())
 def test_train_step_and_sampling_run(name):
     """Forward, loss, backward and reverse sampling for every ablation."""
     torch.manual_seed(0)
@@ -423,10 +455,14 @@ def test_train_step_and_sampling_run(name):
         p.grad.abs().sum() for p in model.parameters() if p.grad is not None
     ]
     assert float(sum(grads)) > 0.0
-    if ABLATIONS[name]["angle_diffusion"]:
-        assert float(losses["loss_angle"]) > 0.0
-    else:
+    cfg = ablation_config(name)
+    mode = resolve_angle_mode(
+        cfg.get("angle_mode"), cfg.get("angle_diffusion")
+    )
+    if mode == "off":
         assert float(losses["loss_angle"]) == 0.0
+    else:
+        assert float(losses["loss_angle"]) > 0.0
 
     out = sample(
         model,
@@ -453,7 +489,7 @@ def test_angle_loss_gradient_reaches_the_shared_backbone():
     b = _batch(seed=8)
     out = _forward(model, b)
     aux = out["angle"]
-    target = angular_denoising_target(
+    target = derived_angular_target(
         aux["theta_t"],
         b["frac"] + 0.05,
         b["lattice"],
@@ -464,7 +500,7 @@ def test_angle_loss_gradient_reaches_the_shared_backbone():
         aux["lg_src"],
         aux["lg_dst"],
     )
-    angle_denoising_loss(aux["eps"], target, aux["weight"]).backward()
+    derived_angle_loss(aux["eps"], target, aux["weight"]).backward()
     touched = {
         name
         for name, p in model.named_parameters()

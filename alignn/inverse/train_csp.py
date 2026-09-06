@@ -12,10 +12,16 @@ from typing import Dict, Optional
 import torch
 from torch.utils.data import DataLoader
 
-from alignn.inverse.ablations import ABLATIONS, ablation_config, describe
+from alignn.inverse.ablations import (
+    ablation_config,
+    ablation_names,
+    describe,
+)
 from alignn.inverse.angles import (
-    angle_denoising_loss,
-    angular_denoising_target,
+    angle_score_loss,
+    clean_angle_state,
+    derived_angle_loss,
+    derived_angular_target,
 )
 from alignn.inverse.data import (
     CrystalDataset,
@@ -23,6 +29,12 @@ from alignn.inverse.data import (
     batch_to,
     collate,
     compute_normalizer,
+)
+from alignn.inverse.denoiser import (
+    dense_pair_index,
+    dense_triplet_index,
+    minimum_image_geometry,
+    resolve_angle_mode,
 )
 from alignn.inverse.diffusion import (
     DiffusionSchedule,
@@ -57,18 +69,25 @@ class EMA:
             s.copy_(p)
 
 
-def angle_loss_from_output(out: Dict, batch: Dict) -> Optional[torch.Tensor]:
-    """Angular denoising loss for one forward pass, or ``None`` if disabled.
+def derived_angle_loss_from_output(
+    out: Dict, batch: Dict
+) -> Optional[torch.Tensor]:
+    """Legacy angular loss for one forward pass, or ``None`` if disabled.
 
-    The target is the angular displacement the forward process applied to
-    each triplet, evaluated on the same periodic images the noised geometry
-    was resolved against, and the loss is FoldingDiff's relevance-weighted
-    wrapped smooth-L1.  See :mod:`alignn.inverse.angles`.
+    Only for ``angle_mode="derived_aux"``.  There is no angular state, so the
+    target has to be built here: it is the angular displacement the ``(F, L)``
+    process applied to each triplet, evaluated on the same periodic images the
+    noised geometry was resolved against, under FoldingDiff's
+    relevance-weighted wrapped smooth-L1.  See :mod:`alignn.inverse.angles`.
+
+    The independent channel does not come through here.  Its target is a
+    wrapped-normal score produced by the forward kernel itself, which is the
+    whole difference between an auxiliary regression and a diffusion channel.
     """
     aux = out.get("angle")
     if aux is None:
         return None
-    target = angular_denoising_target(
+    target = derived_angular_target(
         aux["theta_t"],
         batch["frac"],
         batch["lattice"],
@@ -79,7 +98,20 @@ def angle_loss_from_output(out: Dict, batch: Dict) -> Optional[torch.Tensor]:
         aux["lg_src"],
         aux["lg_dst"],
     )
-    return angle_denoising_loss(aux["eps"], target, aux["weight"])
+    return derived_angle_loss(aux["eps"], target, aux["weight"])
+
+
+def clean_angle_field(batch: Dict, pair_index, triplet_index) -> torch.Tensor:
+    """``Theta_0 = g(F_0, L_0)`` on the persistent triplet set, in turns.
+
+    No gradient is wanted here: this is data, exactly as ``f_0`` is.
+    """
+    lg_src, lg_dst, _ = triplet_index
+    with torch.no_grad():
+        _, _, r0, _, _ = minimum_image_geometry(
+            batch["frac"], batch["lattice"], *pair_index
+        )
+        return clean_angle_state(r0, lg_src, lg_dst)
 
 
 def diffusion_loss(
@@ -91,17 +123,51 @@ def diffusion_loss(
     lattice_weight: float,
     frac_weight: float,
     angle_weight: float = 0.0,
+    angle_loss_weighting: str = "relevance",
 ) -> Dict[str, torch.Tensor]:
+    """One training step's losses for every channel the model carries.
+
+    Under ``angle_mode="independent"`` this is a three-channel diffusion
+    objective.  The forward corruption factorises -- lattice, coordinates and
+    the redundant bond-angle field share the timestep ``t`` and draw
+    independent noise -- and the reverse model does not: all three current
+    states go into a *single* denoiser call, which returns all three
+    predictions.  That asymmetry between forward and reverse is the point of
+    the whole construction.
+
+    The three weights are ordinary hyperparameters and are not required to be
+    equal.  "Coequal diffusion state" is a statement about the process, not
+    about the numerical scale of three mean-squared errors.
+    """
     device = batch["frac"].device
     natoms = batch["natoms"]
     n_graphs = int(natoms.shape[0])
+    num_nodes = int(batch["frac"].shape[0])
+    mode = getattr(model.denoiser, "angle_mode", "off")
+
+    # Persistent indices first, before anything is noised: the angular field
+    # is indexed by a set that must not depend on the corrupted geometry.
+    pair_index = dense_pair_index(natoms)
+    triplet_index = (
+        dense_triplet_index(pair_index, num_nodes=num_nodes)
+        if mode == "independent"
+        else None
+    )
 
     x0 = normalizer.norm_lattice(lattice_to_vec6(batch["lattice"], natoms))
     t = torch.randint(1, schedule.num_steps + 1, (n_graphs,), device=device)
+
+    # ── three independent forward corruptions, one shared timestep ──────
     x_t, eps_lat = schedule.noise_lattice(x0, t)
 
     t_node = t[batch["node_graph_id"]]
     f_t, target_frac = schedule.noise_frac(batch["frac"], t_node)
+
+    theta_t = target_angle = None
+    if triplet_index is not None:
+        theta0 = clean_angle_field(batch, pair_index, triplet_index)
+        t_triplet = t[triplet_index[2]]
+        theta_t, target_angle = schedule.noise_angle(theta0, t_triplet)
 
     lattice_t = vec6_to_lattice(normalizer.denorm_lattice(x_t), natoms)
 
@@ -125,11 +191,24 @@ def diffusion_loss(
         t=t,
         cond_values=cond_values,
         cond_masks=cond_masks,
+        pair_index=pair_index,
+        theta_state=theta_t,
+        triplet_index=triplet_index,
     )
     loss_lat = torch.nn.functional.mse_loss(out["eps_lattice"], eps_lat)
     loss_frac = torch.nn.functional.mse_loss(out["eps_frac"], target_frac)
     total = lattice_weight * loss_lat + frac_weight * loss_frac
-    loss_ang = angle_loss_from_output(out, batch)
+    if mode == "independent":
+        # A score-matching loss like the coordinate one, because the target
+        # is a score and not an angular displacement.
+        loss_ang = angle_score_loss(
+            out["angle"]["eps"],
+            target_angle,
+            out["angle"]["weight"],
+            weighting=angle_loss_weighting,
+        )
+    else:
+        loss_ang = derived_angle_loss_from_output(out, batch)
     if loss_ang is None:
         loss_ang = loss_frac.new_zeros(())
     else:
@@ -150,20 +229,44 @@ def sigma_bucket_report(
     batch: Dict,
     buckets=((1, 300), (300, 600), (600, 800), (800, 1000)),
 ) -> str:
-    """Coordinate loss against the predict-zero baseline, per noise level.
+    """Score losses against the predict-zero baseline, per noise level.
 
     The aggregate coordinate loss is a poor progress signal: most of it comes
     from small-sigma steps whose target is near-unit-variance noise, so a
     model that has learned a lot and one that has learned nothing can look
     almost identical. Comparing to the achievable baseline per bucket makes
     real progress visible.
+
+    The redundant angular field gets the same treatment when it is on, and it
+    is worth reading: unlike the legacy auxiliary regression, that channel is
+    a genuine score-matching problem with a predict-zero baseline of its own,
+    so "is the angular channel learning anything" is now an answerable
+    question rather than a number that only ever goes down because it is being
+    optimised.
+
+    Returns one labelled line per channel.
     """
     device = batch["frac"].device
     n_graphs = int(batch["natoms"].shape[0])
+    num_nodes = int(batch["frac"].shape[0])
+    mode = getattr(model.denoiser, "angle_mode", "off")
     cond_values = build_cond_values(batch, model.conditioner)
     cond_masks = model.conditioner.full_masks(n_graphs, device)
+
+    pair_index = dense_pair_index(batch["natoms"])
+    triplet_index = (
+        dense_triplet_index(pair_index, num_nodes=num_nodes)
+        if mode == "independent"
+        else None
+    )
+    theta0 = (
+        None
+        if triplet_index is None
+        else clean_angle_field(batch, pair_index, triplet_index)
+    )
+
     scale = schedule.num_steps / 1000.0
-    parts = []
+    frac_parts, angle_parts = [], []
     for lo, hi in buckets:
         lo_s, hi_s = max(1, int(lo * scale)), max(2, int(hi * scale))
         torch.manual_seed(99)
@@ -175,6 +278,11 @@ def sigma_bucket_report(
         f_t, tgt = schedule.noise_frac(
             batch["frac"], t[batch["node_graph_id"]]
         )
+        theta_t = tgt_ang = None
+        if triplet_index is not None:
+            theta_t, tgt_ang = schedule.noise_angle(
+                theta0, t[triplet_index[2]]
+            )
         lat_t = vec6_to_lattice(
             normalizer.denorm_lattice(x_t), batch["natoms"]
         )
@@ -188,11 +296,21 @@ def sigma_bucket_report(
             t=t,
             cond_values=cond_values,
             cond_masks=cond_masks,
+            pair_index=pair_index,
+            theta_state=theta_t,
+            triplet_index=triplet_index,
         )
         base = float((tgt**2).mean())
         got = float(((out["eps_frac"] - tgt) ** 2).mean())
-        parts.append(f"[{lo}-{hi}) {base:.3f}->{got:.3f}")
-    return "  ".join(parts)
+        frac_parts.append(f"[{lo}-{hi}) {base:.3f}->{got:.3f}")
+        if tgt_ang is not None:
+            a_base = float((tgt_ang**2).mean())
+            a_got = float(((out["angle"]["eps"] - tgt_ang) ** 2).mean())
+            angle_parts.append(f"[{lo}-{hi}) {a_base:.3f}->{a_got:.3f}")
+    lines = ["frac  vs baseline: " + "  ".join(frac_parts)]
+    if angle_parts:
+        lines.append("angle vs baseline: " + "  ".join(angle_parts))
+    return "\n".join(lines)
 
 
 def main():
@@ -210,6 +328,16 @@ def main():
     ap.add_argument("--num-steps", type=int, default=1000)
     ap.add_argument("--sigma-min", type=float, default=0.005)
     ap.add_argument("--sigma-max", type=float, default=0.5)
+    ap.add_argument(
+        "--angle-sigma-min",
+        type=float,
+        default=None,
+        help="sigma ladder for the redundant bond-angle field; defaults to "
+        "the coordinate ladder, which is the right default because the "
+        "angular state is stored in turns and so has unit period like a "
+        "fractional coordinate",
+    )
+    ap.add_argument("--angle-sigma-max", type=float, default=None)
     ap.add_argument("--prop-dropout", type=float, default=0.15)
     ap.add_argument("--composition-dropout", type=float, default=0.1)
     ap.add_argument("--lattice-weight", type=float, default=1.0)
@@ -221,11 +349,26 @@ def main():
     ap.add_argument(
         "--ablation",
         default="A0",
-        choices=sorted(ABLATIONS),
+        choices=ablation_names(),
         help="named ablation (see alignn.inverse.ablations); "
         "A0 is the unmodified baseline",
     )
-    ap.add_argument("--angle-diffusion", type=int, default=None)
+    ap.add_argument(
+        "--angle-mode",
+        default=None,
+        choices=["off", "derived_aux", "independent"],
+        help="'off' = angles are an input feature only; 'derived_aux' = the "
+        "legacy angular objective read off the (F, L) process; "
+        "'independent' = bond angles are their own diffusion state, "
+        "independently corrupted and jointly denoised",
+    )
+    ap.add_argument(
+        "--angle-diffusion",
+        type=int,
+        default=None,
+        help="deprecated: use --angle-mode.  1 means 'derived_aux' and can "
+        "never mean 'independent'",
+    )
     ap.add_argument("--angle-feedback", type=int, default=None)
     ap.add_argument("--topology", default=None, choices=["knn", "radius"])
     ap.add_argument("--radius-cutoff", type=float, default=None)
@@ -233,6 +376,25 @@ def main():
     ap.add_argument("--gate-pair-messages", type=int, default=None)
     ap.add_argument(
         "--angle-basis", default=None, choices=["cosine_rbf", "fourier"]
+    )
+    ap.add_argument(
+        "--angle-state-basis",
+        default=None,
+        choices=["fourier"],
+        help="encoding of the independently diffused angular state; must be "
+        "periodic in the state, so the geometric bases do not apply",
+    )
+    ap.add_argument("--angle-state-harmonics", type=int, default=None)
+    ap.add_argument(
+        "--angle-loss-weighting",
+        default="relevance",
+        choices=["uniform", "relevance"],
+        help="whether the angular score loss is weighted by triplet "
+        "relevance ('relevance') or supervises every persistent triplet "
+        "equally ('uniform').  Independent of message gating, which always "
+        "uses the relevance -- supervision relevance and message relevance "
+        "are separate design choices and this ablation keeps them separate. "
+        "Neither ever changes which angular variables exist",
     )
     ap.add_argument(
         "--angle-weight",
@@ -331,6 +493,7 @@ def main():
     # Explicit switches win over the named ablation, so a one-off variant does
     # not need a new entry in the table.
     overrides = {
+        "angle_mode": args.angle_mode,
         "angle_diffusion": args.angle_diffusion,
         "angle_feedback": args.angle_feedback,
         "topology": args.topology,
@@ -338,6 +501,8 @@ def main():
         "envelope_exponent": args.envelope_exponent,
         "gate_pair_messages": args.gate_pair_messages,
         "angle_basis": args.angle_basis,
+        "angle_state_basis": args.angle_state_basis,
+        "angle_state_harmonics": args.angle_state_harmonics,
     }
     for key, value in overrides.items():
         if value is None:
@@ -345,6 +510,18 @@ def main():
         if key in ("angle_diffusion", "angle_feedback", "gate_pair_messages"):
             value = bool(value)
         denoiser_config[key] = value
+    # Settle the angular mode once, here, and record it explicitly alongside
+    # the flag it replaced.  A config written from this point on is
+    # unambiguous about which of the two angular channels it means; one
+    # written before it carries only angle_diffusion and resolves -- always --
+    # to the legacy derived arm.
+    denoiser_config["angle_mode"] = resolve_angle_mode(
+        denoiser_config.get("angle_mode"),
+        denoiser_config.get("angle_diffusion"),
+    )
+    denoiser_config["angle_diffusion"] = (
+        denoiser_config["angle_mode"] != "off"
+    )
     # Record what was actually built, so a checkpoint reconstructs itself.
     for key, value in denoiser_config.items():
         setattr(args, key, value)
@@ -353,6 +530,15 @@ def main():
         denoiser_config=denoiser_config,
         conditioner_spec=conditioner_spec,
     ).to(device)
+    # Record what the denoiser actually *resolved*, not merely what it was
+    # asked for.  A field left at its default would otherwise be written as
+    # null, and the checkpoint would silently inherit whatever that default
+    # happens to be whenever it is next loaded rather than what it trained
+    # with.  Same reasoning as writing back the angular sigma ladder below.
+    for key in ("angle_mode", "angle_state_basis", "angle_state_harmonics"):
+        denoiser_config[key] = getattr(model.denoiser, key)
+        setattr(args, key, denoiser_config[key])
+
     n_par = sum(p.numel() for p in model.parameters())
     print(f"ablation {args.ablation}: {describe(args.ablation)}")
     print(f"denoiser: {json.dumps(denoiser_config)}")
@@ -389,7 +575,14 @@ def main():
         num_steps=args.num_steps,
         sigma_min=args.sigma_min,
         sigma_max=args.sigma_max,
+        angle_sigma_min=args.angle_sigma_min,
+        angle_sigma_max=args.angle_sigma_max,
     ).to(device)
+    # Write back what the schedule resolved None to, so the checkpoint's
+    # config names the ladder actually trained with rather than inheriting
+    # whatever the default is when it is next loaded.
+    args.angle_sigma_min = schedule.angle_sigma_min
+    args.angle_sigma_max = schedule.angle_sigma_max
     ema = EMA(model, decay=args.ema_decay)
 
     opt = torch.optim.AdamW(
@@ -435,6 +628,7 @@ def main():
                 args.lattice_weight,
                 args.frac_weight,
                 args.angle_weight,
+                args.angle_loss_weighting,
             )
             opt.zero_grad(set_to_none=True)
             losses["loss"].backward()
@@ -471,6 +665,7 @@ def main():
                     args.lattice_weight,
                     args.frac_weight,
                     args.angle_weight,
+                    args.angle_loss_weighting,
                 )
                 for k in val_agg:
                     val_agg[k] += float(losses[k])
@@ -538,13 +733,11 @@ def main():
                 f"  best {best_val:.4f}  {time.time() - t_start:.0f}s",
                 flush=True,
             )
-            print(
-                "    frac vs baseline: "
-                + sigma_bucket_report(
-                    ema.shadow, schedule, normalizer, report_batch
-                ),
-                flush=True,
+            report = sigma_bucket_report(
+                ema.shadow, schedule, normalizer, report_batch
             )
+            for line in report.splitlines():
+                print("    " + line, flush=True)
             (out_dir / "history.json").write_text(json.dumps(history))
 
     torch.save(

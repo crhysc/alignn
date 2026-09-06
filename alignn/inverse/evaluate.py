@@ -13,6 +13,15 @@ and a model that merely places atoms plausibly on average need not.  Reported
 as KL, Jensen-Shannon and 1-D Wasserstein distance between normalised
 histograms, all on the same binning.
 
+**Angular consistency (diagnostic).**  When bond angles are diffused as their
+own state, ``Theta_t`` and the angle implied by ``(F_t, L_t)`` are corrupted
+independently and are under no obligation to agree until the trajectory ends.
+Whether they nevertheless *become* mutually consistent as denoising proceeds
+is the most direct observable question the construction raises, so
+:func:`angular_consistency` measures it.  It is a diagnostic and never a
+training signal: penalising this quantity would replace the experiment with a
+different one.
+
 **Relaxation displacement.**  How far a generated structure has to move to
 reach the nearest local minimum of the force field.  MatterGen (Zeni et al.,
 Nature 639, 624, 2025) evaluates generated structures by how close they sit to
@@ -191,6 +200,40 @@ def compare_angle_distributions(
         "n_reference": int(torch.as_tensor(reference).numel()),
         "bins": bins,
     }
+
+
+def angular_consistency(
+    theta_state: torch.Tensor,
+    r: torch.Tensor,
+    lg_src: torch.Tensor,
+    lg_dst: torch.Tensor,
+    weight: Optional[torch.Tensor] = None,
+) -> float:
+    """Mean circular distance from ``Theta_t`` to ``g(F_t, L_t)``, in turns.
+
+    ``r`` holds the current Cartesian pair vectors, ``lg_src``/``lg_dst`` the
+    persistent triplet index, and ``weight`` the triplet relevance if the
+    average should be restricted to triplets that currently matter.  Zero
+    means the two redundant representations agree exactly; the maximum is 0.5,
+    which is antipodal on the unit-period circle.
+
+    Recorded against reverse timestep, this is the curve that says whether
+    independently corrupted redundant representations of one crystal
+    spontaneously reconcile during denoising.  It is **not** a loss.  The
+    import is local so that this module keeps its light dependency surface for
+    the scoring environment.
+    """
+    from alignn.inverse.angles import (
+        circular_turn_distance,
+        clean_angle_state,
+    )
+
+    d = circular_turn_distance(
+        theta_state, clean_angle_state(r, lg_src, lg_dst)
+    )
+    if weight is None:
+        return float(d.mean())
+    return float((weight * d).sum() / weight.sum().clamp_min(1e-8))
 
 
 def _min_image_displacement(before, after) -> torch.Tensor:

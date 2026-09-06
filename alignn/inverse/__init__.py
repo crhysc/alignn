@@ -7,18 +7,21 @@ denoising network.
 
 The pieces:
 
-``diffusion``  noise schedules, the wrapped-normal (torus) process used for
-               fractional coordinates and the DDPM process used for the
-               symmetric lattice representation.
+``diffusion``  noise schedules: the DDPM process for the symmetric lattice
+               representation and the wrapped-normal (torus) process used both
+               for fractional coordinates and for the redundant bond-angle
+               field, whose corruption is independent of theirs.
 ``denoiser``   the ALIGNN denoising network.
 ``data``       dataset / collation from the AtomBench split JSONs.
 ``sample``     ancestral + Langevin-corrector sampling with classifier-free
                guidance on the conditioning property.
-``angles``     bond-angle denoising target and the smooth (DimeNet envelope /
-               ReaxFF product gate) triplet topology.
+``angles``     the redundant bond-angle field (a persistent, independently
+               diffused state), the legacy derived angular target it replaces,
+               and the smooth (DimeNet envelope / ReaxFF product gate) triplet
+               topology.
 ``layers``     ALIGNN convolutions taking an optional per-edge or per-triplet
                weight, so a message can fade out instead of being deleted.
-``ablations``  named configurations for the angular-diffusion ablation suite.
+``ablations``  named configurations for the angular ablation suites.
 ``evaluate``   bond-angle distribution and relaxation-displacement metrics.
 """
 

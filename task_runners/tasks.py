@@ -44,10 +44,11 @@ from alignn.inverse.ablations import (
     COMPARISONS,
     DESCRIPTIONS,
     MATRIX_COMPARISONS,
-    MATRIX_COMPUTE_COMPARISONS,
-    MATRIX_COMPUTE_DESCRIPTIONS,
     MATRIX_DESCRIPTIONS,
+    MATRIX_STATE_COMPARISONS,
+    MATRIX_STATE_DESCRIPTIONS,
     all_cells,
+    matrix_cells,
 )
 
 REPO = Path(__file__).resolve().parents[1]
@@ -755,16 +756,40 @@ def _lg_angle_matrix(ctx: Ctx, split: str) -> List[Unit]:
     arm A, so the top row of this matrix *is* the published line-graph
     ablation, and the bottom row extends it with the angular objective.
 
-    Six cells, not four.  Depth cannot level parameters and compute at the
-    same time -- a line-graph layer holds the same parameters as two pair
-    convolutions but runs its edge update over 5.4x as many triplets as there
-    are pairs -- so the suite carries both normalisations and reports them
-    side by side.  The two extra cells are the no-line-graph row rebuilt at
-    the compute-matched depth; the line-graph cells are shared, so this costs
-    two extra trainings rather than four.
+    Parameter-matched, not compute-matched: the line-graph cells run their
+    edge update over 5.4x as many triplets as there are pairs on a real
+    batch, so they cost measurably more wall-clock per step than the
+    no-line-graph cells at this matched parameter count. Rather than a
+    second, compute-matched 2x2 to correct for that, ``analyze.py`` sums
+    each cell's own measured wall-clock into GPU-hours, so the asymmetry is
+    a reported number, not a second experiment.
     """
     units: List[Unit] = []
     for label, cell in all_cells().items():
+        units += _split_units(
+            ctx,
+            split,
+            f"{split}_{cell['config']}",
+            label,
+            alignn_layers=cell["alignn_layers"],
+            gcn_layers=cell["gcn_layers"],
+            ablation=cell["ablation"],
+        )
+    return units
+
+
+def _lg_angle_state_matrix(ctx: Ctx, split: str) -> List[Unit]:
+    """The line-graph x *angular-state* 2x2 on one prepared split.
+
+    :data:`alignn.inverse.ablations.MATRIX_STATE`: the same two non-angular
+    cells as :func:`_lg_angle_matrix` -- same config names, so an existing
+    run tree's ``nolg`` and ``A0`` checkpoints are reused through the stage
+    markers rather than retrained -- and the angular factor is ``B3``, the
+    independently diffused bond-angle field, in place of the derived
+    auxiliary target that ``A3`` is.
+    """
+    units: List[Unit] = []
+    for label, cell in matrix_cells("state").items():
         units += _split_units(
             ctx,
             split,
@@ -1043,8 +1068,8 @@ TASKS: Dict[str, Task] = {
         "Table 3 (tab:inverse_ablation), extended to cross both factors",
         lambda ctx: _lg_angle_matrix(ctx, "jarvis"),
         needs=("data-jarvis",),
-        comparisons={**MATRIX_COMPARISONS, **MATRIX_COMPUTE_COMPARISONS},
-        legend={**MATRIX_DESCRIPTIONS, **MATRIX_COMPUTE_DESCRIPTIONS},
+        comparisons=dict(MATRIX_COMPARISONS),
+        legend=dict(MATRIX_DESCRIPTIONS),
         select_on="structural",
     ),
     "lg-angle-matrix-alex": Task(
@@ -1054,12 +1079,36 @@ TASKS: Dict[str, Task] = {
         "Table 3 (tab:inverse_ablation), both factors, on the larger split",
         lambda ctx: _lg_angle_matrix(ctx, "alex"),
         needs=("data-alex",),
-        comparisons={**MATRIX_COMPARISONS, **MATRIX_COMPUTE_COMPARISONS},
-        legend={**MATRIX_DESCRIPTIONS, **MATRIX_COMPUTE_DESCRIPTIONS},
+        comparisons=dict(MATRIX_COMPARISONS),
+        legend=dict(MATRIX_DESCRIPTIONS),
         select_on="structural",
         # 825 test targets against JARVIS's 103 is the power this split
         # exists for, and it comes from the test set rather than from seed
         # replication.  Generation scales with targets and dominates the run.
+        default_seeds=(0,),
+    ),
+    "lg-angle-state-matrix": Task(
+        "lg-angle-state-matrix",
+        "Line graph x independently diffused bond-angle state (B3), "
+        "crossed 2x2, on JARVIS Supercon-3D.",
+        "Table 3 (tab:inverse_ablation), with the angular factor as a "
+        "diffusion state rather than a derived target",
+        lambda ctx: _lg_angle_state_matrix(ctx, "jarvis"),
+        needs=("data-jarvis",),
+        comparisons=dict(MATRIX_STATE_COMPARISONS),
+        legend=dict(MATRIX_STATE_DESCRIPTIONS),
+        select_on="structural",
+    ),
+    "lg-angle-state-matrix-alex": Task(
+        "lg-angle-state-matrix-alex",
+        "Line graph x independently diffused bond-angle state (B3), "
+        "crossed 2x2, on Alexandria DS-A/B.",
+        "Table 3 (tab:inverse_ablation), angular state, on the larger split",
+        lambda ctx: _lg_angle_state_matrix(ctx, "alex"),
+        needs=("data-alex",),
+        comparisons=dict(MATRIX_STATE_COMPARISONS),
+        legend=dict(MATRIX_STATE_DESCRIPTIONS),
+        select_on="structural",
         default_seeds=(0,),
     ),
     "pipeline-ablation": Task(

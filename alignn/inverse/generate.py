@@ -211,6 +211,16 @@ class ALIGNNGenerator:
                 num_steps=self.num_steps,
                 sigma_min=self.config["sigma_min"],
                 sigma_max=self.config["sigma_max"],
+                # Carried explicitly: without it, shortening the step count
+                # would silently re-ladder the angular channel onto the
+                # coordinate sigmas and sample an independently-diffused
+                # checkpoint under a schedule it was never trained with.
+                angle_sigma_min=self.config.get(
+                    "angle_sigma_min", self.config["sigma_min"]
+                ),
+                angle_sigma_max=self.config.get(
+                    "angle_sigma_max", self.config["sigma_max"]
+                ),
             ).to(self.device)
         )
         self.model.denoiser.num_steps = self.num_steps

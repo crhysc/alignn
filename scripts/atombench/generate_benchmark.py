@@ -147,6 +147,12 @@ def main():
         chunks.append(cur)
 
     candidates = [[] for _ in items]
+    # Kept only as a last resort: if every candidate of some target diverged,
+    # that target still needs a row in the CSV, and a finite-but-worthless
+    # structure scores badly, where an absent one would take the whole
+    # benchmark down with a missing prediction.
+    quarantined = [[] for _ in items]
+    n_diverged = 0
     t0 = time.time()
     for ci, chunk in enumerate(chunks, 1):
         batch = make_generation_batch([r[2] for r in chunk], device)
@@ -166,11 +172,35 @@ def main():
             batch["atomic_numbers"],
             batch["natoms"],
         )
-        for (idx, _c, _it), a in zip(chunk, atoms):
-            candidates[idx].append(a)
+        div = out.get("diverged")
+        div = [False] * len(chunk) if div is None else div.tolist()
+        for (idx, _c, _it), a, bad in zip(chunk, atoms, div):
+            if bad:
+                # The reverse trajectory left the reals for this candidate.
+                # It is not a structure and must not be scored as one.
+                n_diverged += 1
+                quarantined[idx].append(a)
+            else:
+                candidates[idx].append(a)
         print(
             f"  sampled chunk {ci}/{len(chunks)} "
             f"({len(chunk)} structures, {time.time() - t0:.0f}s)",
+            flush=True,
+        )
+
+    if n_diverged:
+        empty = [i for i, c in enumerate(candidates) if not c]
+        for i in empty:
+            candidates[i] = quarantined[i]
+        print(
+            f"  dropped {n_diverged} of {len(expanded)} candidates whose "
+            f"sampling trajectory diverged"
+            + (
+                f"; {len(empty)} target(s) lost every candidate and kept "
+                "theirs as a placeholder"
+                if empty
+                else ""
+            ),
             flush=True,
         )
 
